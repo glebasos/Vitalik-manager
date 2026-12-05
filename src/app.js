@@ -49,6 +49,7 @@ import {
   uwtSpecToWaveform,
   wavBytesToFrames,
 } from "./vital_codec.js";
+import { compressorMakeup } from "./level_probe.js";
 import { VitalikMidi } from "./sysex_midi.js";
 import { AudioPreview } from "./audio_preview.js";
 
@@ -234,7 +235,13 @@ async function importFileBytes(fileName, u8, targetSlot = null) {
       if (idx !== null && state.wavetables.filter(Boolean).length > before) wtAdded++;
       return idx;
     };
-    const { raw, report } = convertVitalPreset(j, stem, alloc, { preferBuiltin: state.preferBuiltin });
+    const conv = convertVitalPreset(j, stem, alloc, { preferBuiltin: state.preferBuiltin });
+    const report = conv.report;
+    // Vital's compressor: its level, measured in Vitalik's engine, put back (level_probe.js)
+    const uwts = state.wavetables.map((w) => (w ? packUwtEntry(w.name, w.spec) : null));
+    const mk = await compressorMakeup(conv.raw, report.comp, uwts);
+    const raw = mk.raw;
+    if (mk.note) report.notes.push(mk.note);
     const slot = targetSlot !== null && targetSlot >= 0 && targetSlot < NUSER
       ? targetSlot
       : firstFreePresetSlot();

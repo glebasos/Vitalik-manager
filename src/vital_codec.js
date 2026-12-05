@@ -1474,8 +1474,106 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
       author: String(vitalJson.author || ""),
       style: String(vitalJson.preset_style || ""),
       comments: String(vitalJson.comments || ""),
+      comp: compressorSettings(s),
     },
   };
+}
+
+// ==============================================================================
+// The compressor's make-up (Vitalik/tools/vital_import.py compressor_makeup, byte-for-byte). Vitalik has no
+// compressor; Vital's is often an upward one (OTT style) that lifts a quiet patch by 10..15 dB. level_probe.js plays
+// the patch in Vitalik's engine (WebAssembly), runs its voice bus through a copy of Vital's compressor and returns
+// the gain it would have added; applyMakeup puts it back into the volume and, past the volume's +6 dB, into the
+// oscillator levels. The level only: the compressor's squash and pumping are not reproduced.
+// ==============================================================================
+const COMP_BANDS = ["low", "band", "high"];
+const COMP_BAND_FIELDS = ["upper_threshold", "lower_threshold", "upper_ratio", "lower_ratio", "gain"];
+const COMP_DEFAULTS = {
+  enabled_bands: 0.0, attack: 0.5, release: 0.5, mix: 1.0,
+  low_upper_threshold: -28.0, low_lower_threshold: -35.0, low_upper_ratio: 0.9, low_lower_ratio: 0.8, low_gain: 16.3,
+  band_upper_threshold: -25.0, band_lower_threshold: -36.0, band_upper_ratio: 0.857, band_lower_ratio: 0.8,
+  band_gain: 11.7,
+  high_upper_threshold: -30.0, high_lower_threshold: -35.0, high_upper_ratio: 1.0, high_lower_ratio: 0.8,
+  high_gain: 16.3,
+};                                              // Vital's own (synth_parameters.cpp)
+export const MAKEUP_MIN_DB = 0.5;               // smaller differences are left alone
+export const MAKEUP_PEAK_DBFS = 20.0 * Math.log10(23000 / 32768); // the probe's chord stays under vk_limit's knee
+
+// The compressor's settings in the probe's order, or null when it is off
+export function compressorSettings(s) {
+  const get = (k) => {
+    const v = s["compressor_" + k];
+    return typeof v === "number" && Number.isFinite(v) ? v : COMP_DEFAULTS[k];
+  };
+  const on = s.compressor_on;
+  if (typeof on !== "number" || !(on >= 0.5) || get("mix") <= 0.0) return null;
+  const out = [pyRound(get("enabled_bands")), get("attack"), get("release"), get("mix")];
+  for (const b of COMP_BANDS) for (const f of COMP_BAND_FIELDS) out.push(get(`${b}_${f}`));
+  return out;
+}
+
+// The patch with gainDb more level: the volume first (up to Vital's +6 dB), then the oscillators' levels and the
+// modulations into them (levels are quadratic: x k on all of them is k^2 on the amplitude, each level's top within 1).
+// Returns { raw, got } (the gain it got, dB).
+export function applyMakeup(patch, gainDb) {
+  const buf = Uint8Array.from(patch);
+  const dv = new DataView(buf.buffer);
+  const p = new Int8Array(buf.buffer, OFS_P, P_COUNT);
+  const sp = (i) => PARAMS[i].spec;
+  const vi = PINDEX["volume"];
+  const raw = fromStore(sp(vi), p[vi]);
+  const db0 = Math.sqrt(Math.max(raw, 0.0)) - 80.0;
+  const want = db0 + gainDb > -80.0 ? (db0 + gainDb + 80.0) ** 2 : 0.0;
+  p[vi] = toStore(sp(vi), want);
+  let got = Math.sqrt(Math.max(fromStore(sp(vi), p[vi]), 0.0)) - 80.0 - db0;
+  const rest = gainDb - got;
+  if (rest > MAKEUP_MIN_DB / 2) {
+    const levels = [];
+    for (let o = 0; o < 3; o++) {
+      const on = PINDEX[`osc_${o + 1}_on`];
+      if (fromStore(sp(on), p[on]) >= 0.5) levels.push(PINDEX[`osc_${o + 1}_level`]);
+    }
+    if (fromStore(sp(PINDEX["sample_on"]), p[PINDEX["sample_on"]]) >= 0.5) levels.push(PINDEX["sample_level"]);
+    const dst = (k) => dv.getUint16(OFS_MOD_DST + 2 * k, true) - 1;
+    const mods = [];
+    for (let k = 0; k < NUM_MOD; k++) if (levels.includes(dst(k)) && buf[OFS_MOD_SRC + k]) mods.push(k);
+    const amt = {};
+    for (const k of mods) amt[k] = PINDEX[`modulation_${k + 1}_amount`];
+    const tops = () => levels.map((li) => {
+      let top = fromStore(sp(li), p[li]);
+      let add = 0;
+      for (const k of mods) if (dst(k) === li) add += Math.max(0.0, fromStore(sp(amt[k]), p[amt[k]]));
+      return top + add;
+    });
+    const before = tops();
+    const peak = before.length ? Math.max(...before) : 0.0;
+    if (peak > 0.0) {
+      const k = Math.min(10.0 ** (rest / 40.0), 1.0 / peak);
+      if (k > 1.0) {
+        for (const li of levels) p[li] = toStore(sp(li), fromStore(sp(li), p[li]) * k);
+        for (const k2 of mods) p[amt[k2]] = toStore(sp(amt[k2]), fromStore(sp(amt[k2]), p[amt[k2]]) * k);
+        const sum = (a) => a.reduce((x, y) => x + y, 0);
+        got += 40.0 * Math.log10(sum(tops()) / sum(before));
+      }
+    }
+  }
+  return { raw: buf, got };
+}
+
+// What to do with a measured gain g (dB) on a patch whose output peaks at peak (dBFS): { raw, note }
+export function makeupFromMeasure(patch, g, peak) {
+  const fmt = (x) => (x >= 0 ? "+" : "") + x.toFixed(1);
+  const room = MAKEUP_PEAK_DBFS - peak;         // Vital's compressor holds its peaks down; a plain gain would not
+  const want = g > 0 ? Math.min(g, room) : g;
+  if (Math.abs(want) < MAKEUP_MIN_DB) {
+    const why = Math.abs(g) < MAKEUP_MIN_DB ? "" : ` (its peaks are already at ${peak.toFixed(1)} dBFS)`;
+    return { raw: patch, note: `compressor: adds ${fmt(g)} dB in Vital, left as it is${why}` };
+  }
+  const { raw, got } = applyMakeup(patch, want);
+  let msg = `compressor: adds ${fmt(g)} dB in Vital; made up ${fmt(got)} dB`;
+  if (want < g - 0.05) msg += ` (held to ${fmt(want)} dB: more would push its peaks into the limiter)`;
+  else if (want - got >= 1.0) msg += ` (${(want - got).toFixed(1)} dB short: the volume and the oscillator levels are at their tops)`;
+  return { raw, note: msg + " (the level only, not its squash)" };
 }
 
 // ==============================================================================

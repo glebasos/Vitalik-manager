@@ -6,6 +6,7 @@ Lightweight, standalone preset & wavetable librarian for the **[Vitalik](https:/
 
 - **Native Vital Preset Support (`.vital`)**: Converts `.vital` presets directly (all 309 Vitalik v2 parameters, 16-slot modulation compaction, weighted 16-point LFO curve reduction, FX chain ordering, and embedded custom wavetables) with a detailed conversion report.
 - **Recorded Samples Become Wavetables**: A preset built on Vital's SAMPLE source (a piano, a voice) no longer plays white noise: the recording's pitch is detected, 16 cycles from its attack to its decay become a user wavetable on a free oscillator, and a free envelope scans them over the recording's length. Noise-like samples stay white noise.
+- **Compressor Level Make-Up**: Vitalik has no compressor, so quiet Vital presets that rely on Vital's upward/OTT compressor are played through an embedded WebAssembly build of Vitalik's engine (`vk_probe_wasm.js`) and Vital's multiband compressor math (`level_probe.js`) to restore their output level (volume first, then oscillator levels, capped to stay under the limiter knee).
 - **Wavetable Converter & 3D Visualizer**: Imports `.vitaltable`, `.wav` (8/16/24/32-bit PCM & float32), `.vitalbank`/`.zip`, and `.vkwt` into Vitalik's 16-frame × 120-harmonic Q15 spectrum format. Includes a 3D waterfall view, frame scrubber, harmonic spectrum display, and `.wav` export (16×2048 32-bit float, Serum/Vital compatible).
 - **Bidirectional USB-MIDI SysEx (`kit_backup.h`)**:
   - **Pull from Device** to inspect, reorganize, rename, or export presets & wavetables currently on your FM-1 / SMK-37.
@@ -21,7 +22,7 @@ Lightweight, standalone preset & wavetable librarian for the **[Vitalik](https:/
 
 Two lightweight artifacts are built for every release:
 
-1. **`vitalik-manager.html`** (~165 KB single file, zero dependencies)
+1. **`vitalik-manager.html`** (~326 KB single file, zero dependencies)
    - Host on GitHub Pages or open in Chrome/Edge over HTTPS/localhost for direct Web MIDI SysEx.
    - Also works 100% offline via `file://` for converting `.vital` presets, inspecting wavetables, and exporting `pack.json` / `.bin`.
 2. **`VitalikManager.exe`** (Windows standalone executable, ~8 MB, zero external deps)
@@ -44,6 +45,9 @@ python launcher/build_exe.py
 
 # 4. Run verification tests (requires Node.js 18+)
 node tests/verify_codec.mjs
+
+# 5. (Optional) Rebuild src/vk_probe_wasm.js after Vitalik engine changes (requires LLVM clang + wasm-ld)
+python scripts/build_probe_wasm.py
 ```
 
 ## License

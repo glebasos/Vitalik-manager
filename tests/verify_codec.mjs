@@ -41,6 +41,7 @@ import {
   wavBytesToFrames,
 } from "../src/vital_codec.js";
 import { bkPack7, bkUnpack7 } from "../src/sysex_midi.js";
+import { compressorMakeup } from "../src/level_probe.js";
 
 console.log("=== Vitalik Manager Codec Verification ===");
 
@@ -288,5 +289,70 @@ if (ld) {
   assert.ok(ld.report.notes.some((n) => n.startsWith("mod wheel saved at 1.00")), "LD_Release: mod wheel note");
 }
 if (phatt || ld) console.log("[PASS] Line Source tables, keyframe morphing and the saved mod wheel verified");
+
+// 6. The compressor's make-up (level_probe.js, the WebAssembly probe) against vital_import.py's (tools/vk_level_probe.c)
+{
+  // a quiet synthetic patch: works anywhere (no Python, no reference presets)
+  const q = convertVitalPreset({ preset_name: "QUIET", synth_version: "1.5.5", settings: {
+    osc_1_on: 1, osc_1_level: 0.15, compressor_on: 1, compressor_mix: 1, compressor_enabled_bands: 3 } }, "QUIET",
+  () => null);
+  assert.ok(q.report.comp, "QUIET: the compressor's settings should be reported");
+  const r = await compressorMakeup(q.raw, q.report.comp, new Array(16).fill(null));
+  assert.ok(r.note && /made up \+/.test(r.note), `QUIET: no make-up: ${r.note}`);
+  assert.ok(unpackPatch(r.raw).p[PINDEX["volume"]] > unpackPatch(q.raw).p[PINDEX["volume"]], "QUIET: volume raised");
+  const off = convertVitalPreset({ preset_name: "OFF", synth_version: "1.5.5", settings: { osc_1_level: 0.15 } },
+    "OFF", () => null);
+  assert.equal(off.report.comp, null, "no compressor: nothing to make up");
+  console.log(`[PASS] Compressor make-up on a quiet patch: ${r.note}`);
+}
+const makeupPresets = [
+  "E:/Projects/FM1/Vitalik/Morning_Keys.vital",        // quiet, lifted by Vital's compressor: made up in full
+  "E:/Projects/FM1/Vitalik/Phatt_Bass.vital",          // held back by its peaks
+  "E:/Projects/FM1/Vitalik/DJST_Grand_Piano.vital",    // multiband at a low mix, on a sampled table
+  "E:/Projects/FM1/Vitalik/Particle_Arts_Lead.vital",  // past the volume's +6 dB: into the oscillator levels
+].filter((p) => fs.existsSync(p));
+if (fs.existsSync(path.join(vitalikTools, "vital_import.py")) && makeupPresets.length) {
+  for (const fn of makeupPresets) {
+    const jsUwts = [];
+    const alloc = (name, spec) => {
+      const fp = specFingerprint(spec);
+      const ex = jsUwts.findIndex((w) => w.fp === fp);
+      if (ex >= 0) return ex;
+      jsUwts.push({ name, spec, fp });
+      return jsUwts.length - 1;
+    };
+    const { raw, report } = convertVitalPreset(JSON.parse(fs.readFileSync(fn, "utf8")), path.basename(fn, ".vital"), alloc);
+    const ents = Array.from({ length: 16 }, (_, i) => (jsUwts[i] ? packUwtEntry(jsUwts[i].name, jsUwts[i].spec) : null));
+    const js = await compressorMakeup(raw, report.comp, ents);
+    const pyOut = execFileSync("python", ["-c", [
+      "import base64, json, sys",
+      `sys.path.insert(0, ${JSON.stringify(vitalikTools)})`,
+      "import vital_import as vi",
+      `j = json.load(open(${JSON.stringify(fn)}, "r", encoding="utf-8"))`,
+      "uwts = []; h = {}",
+      "def al(n, sp):",
+      "    k = vi.spec_hash(sp)",
+      "    if k in h: return h[k]",
+      "    idx = len(uwts); uwts.append((n, sp)); h[k] = idx; return idx",
+      `raw, rep = vi.convert_vital_preset(j, ${JSON.stringify(path.basename(fn, ".vital"))}, al)`,
+      "notes = {}",
+      "comps = {0: rep['comp']} if rep['comp'] else {}",
+      "out = vi.compressor_makeup([raw], b''.join(vi.pack_uwt_entry(n, sp) for n, sp in uwts), comps, notes)",
+      'print(json.dumps({"patch": base64.b64encode(out[0]).decode(), "notes": notes.get(0, [])}))',
+    ].join("\n")], { encoding: "utf8" });
+    const py = JSON.parse(pyOut);
+    const name = path.basename(fn);
+    if (py.notes.some((n) => n.includes("no C compiler"))) {
+      console.log(`[SKIP] ${name}: vital_import.py has no C compiler for its probe`);
+      continue;
+    }
+    assert.deepEqual(js.note ? [js.note] : [], py.notes, `${name}: make-up notes differ`);
+    const pyPatch = new Uint8Array(Buffer.from(py.patch, "base64"));
+    const diffs = [];
+    for (let b = 0; b < PATCH_SIZE; b++) if (js.raw[b] !== pyPatch[b]) diffs.push({ byte: b, js: js.raw[b], py: pyPatch[b] });
+    assert.equal(diffs.length, 0, `${name}: made-up patch bytes differ at ${JSON.stringify(diffs.slice(0, 10))}`);
+    console.log(`[PASS] ${name} -> make-up IDENTICAL to vital_import.py: ${js.note}`);
+  }
+}
 
 console.log("=== ALL CHECKS PASSED ===");

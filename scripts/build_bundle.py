@@ -16,6 +16,8 @@ DIST = ROOT / "dist"
 JS_ORDER = [
     "param_spec.js",
     "vital_codec.js",
+    "vk_probe_wasm.js",
+    "level_probe.js",
     "sysex_midi.js",
     "audio_preview.js",
     "app.js",
