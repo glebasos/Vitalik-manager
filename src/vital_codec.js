@@ -45,7 +45,7 @@ export const SMK_BLOBS_AT = 0x0009E000;
 export const SMK_OWNER_AT = 0x000AF000;
 export const SMK_SLOTS_AT = 0x000C2000;
 
-export const VK_NFACT = 12;
+export const VK_NFACT = 48;
 export const VK_NTABLES = 20;
 export const VK_NFRAMES = 16;
 export const VK_UWT_PER_SLOT = 2;
