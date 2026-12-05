@@ -1,0 +1,79 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  test-and-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify codec & flash layout
+        run: node tests/verify_codec.mjs
+      - name: Build single-file HTML bundle
+        run: python3 scripts/build_bundle.py
+      - name: Check bundled HTML syntax
+        run: |
+          node -e "const fs=require('fs'),h=fs.readFileSync('dist/vitalik-manager.html','utf8');new Function(h.match(/<script>([\s\S]*)<\/script>/)[1]);"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vitalik-manager-html
+          path: dist/vitalik-manager.html
+
+  build-executables:
+    needs: test-and-bundle
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: VitalikManager-windows-x64.exe
+            built: dist/VitalikManager.exe
+          - os: macos-latest
+            artifact: VitalikManager-macos
+            built: dist/VitalikManager
+          - os: ubuntu-latest
+            artifact: VitalikManager-linux-x64
+            built: dist/VitalikManager
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyInstaller
+        run: python -m pip install pyinstaller
+      - name: Build standalone launcher executable
+        run: python launcher/build_exe.py
+      - name: Rename release artifact
+        shell: bash
+        run: cp "${{ matrix.built }}" "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  publish:
+    needs: [test-and-bundle, build-executables]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Compute checksums
+        run: (cd release-files && sha256sum * > SHA256SUMS)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

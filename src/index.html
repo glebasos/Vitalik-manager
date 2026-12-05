@@ -1,0 +1,99 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vitalik Manager — Presets &amp; Wavetables</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22%3E%3Crect width=%2224%22 height=%2224%22 rx=%225%22 fill=%22%23141022%22/%3E%3Cpath d=%22M4.5 6l7.5 13L19.5 6h-3.4L12 13.3 7.9 6z%22 fill=%22%23aa80ff%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-logo" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+        <path d="M3 5l9 15L21 5h-3.8L12 13.8 6.8 5z" fill="#aa80ff"/>
+        <circle cx="12" cy="5.5" r="2" fill="#4de0c8"/>
+      </svg>
+    </div>
+    <div>
+      <h1>VITALIK MANAGER</h1>
+      <div class="sub">FM-1 &amp; SMK-37 Preset + Wavetable Librarian (Patch v2)</div>
+    </div>
+    <span id="transportBadge" class="badge">Detecting MIDI…</span>
+  </div>
+
+  <div class="device-bar">
+    <select id="boardSel" title="Target hardware board (auto-detected on device connect)">
+      <option value="fm1">FM-1</option>
+      <option value="smk37">SMK-37</option>
+    </select>
+    <select id="midiPortSel" title="USB-MIDI device port" style="max-width: 190px;">
+      <option value="">No MIDI port</option>
+    </select>
+    <button id="btnRefreshMidi" class="btn" title="Refresh MIDI ports">↻ Ports</button>
+    <button id="btnPull" class="btn mint" title="Read presets, wavetables &amp; project map from connected device">⬇ Pull Device</button>
+    <button id="btnPush" class="btn primary" title="Write bank to connected FM-1 / SMK-37 over USB-MIDI SysEx">⬆ Push to Device</button>
+    <button id="btnBackup" class="btn" title="Download full raw flash backup JSON from connected device">💾 Backup</button>
+    <button id="btnQuit" class="btn danger" style="display:none" title="Stop local Vitalik Manager launcher">⏻ Quit</button>
+  </div>
+</header>
+
+<div class="toolbar">
+  <div class="toolbar-group">
+    <button id="btnImportFiles" class="btn primary">+ Import Files</button>
+    <button id="btnImportFolder" class="btn">+ Folder</button>
+    <input id="fileInput" type="file" multiple hidden
+           accept=".vital,.vitaltable,.wav,.vitalbank,.zip,.json,.bin,.vkp,.vkwt">
+    <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
+    <label class="toggle" title="Use Vitalik's built-in BASIC SHAPES for Vital's Init/Sine/Tri/Saw/Square to save User WT slots">
+      <input id="chkBuiltin" type="checkbox" checked> Built-in basic shapes
+    </label>
+    <label class="toggle" title="Allow user wavetables U9..U16 (flash slots 4..7, shared with 4-Track Groovebox Projects)">
+      <input id="chkSharedWt" type="checkbox"> Allow U9–U16 (shared w/ Projects)
+    </label>
+  </div>
+  <div class="toolbar-group">
+    <button id="btnExportPack" class="btn" title="Export vitalik-flash-v2 pack.json (for Web Emulator &amp; CLI)">Export pack.json</button>
+    <button id="btnExportBin" class="btn" title="Export 1 MiB NOR flash image (.bin)">Export .bin</button>
+    <button id="btnClearAll" class="btn danger" title="Clear all presets and wavetables from workspace">Clear</button>
+  </div>
+</div>
+
+<main class="workspace">
+  <section class="bank-pane">
+    <div class="tabs">
+      <div class="tab-btns">
+        <button id="tabPresets" class="tab-btn active">Presets <span id="cntPresets" class="cnt">0/56</span></button>
+        <button id="tabWts" class="tab-btn">Wavetables <span id="cntWts" class="cnt">0/16</span></button>
+      </div>
+      <div class="tab-tools">
+        <input id="searchBox" type="search" placeholder="Filter slots…">
+        <button id="btnCompact" class="btn sm" title="Pack occupied slots cleanly without gaps">Compact</button>
+        <button id="btnPruneWt" class="btn sm" title="Remove user wavetables not referenced by any preset">Prune WTs</button>
+      </div>
+    </div>
+    <div id="slotList" class="slot-list"></div>
+  </section>
+
+  <section id="inspector" class="inspector-pane"></section>
+</main>
+
+<footer class="statusbar">
+  <div id="statusMsg" class="status-msg">Ready — drop .vital presets, .vitaltable, .wav, .vitalbank, or pull from your FM-1 / SMK-37.</div>
+  <div id="progWrap" class="prog-wrap"><div id="progBar" class="prog-bar"></div></div>
+  <div id="flashStats" class="badge">0 blobs · 0 WT slots</div>
+</footer>
+
+<div id="dropOverlay" class="drop-overlay">
+  <div class="drop-overlay-box">
+    <h2>Drop to Import into Vitalik</h2>
+    <p>.vital presets · .vitaltable · .wav · .vitalbank / .zip · pack.json · .bin</p>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1523 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Vitalik v2 complete Vital preset (.vital), wavetable (.vitaltable, .wav), archive (.vitalbank, .zip),
+// and FM-1 / SMK-37 flash sector codec. Pure ES module with zero external dependencies.
+
+import {
+  BUILTIN_TABLES,
+  EFFECTS,
+  FLAG_MOD,
+  LFO_MAX_POINTS,
+  MODULATION_FIELDS,
+  NUM_LFO,
+  NUM_MOD,
+  NUM_OSC,
+  PARAMS,
+  PINDEX,
+  P_COUNT,
+  SOURCES,
+  VITAL_EFFECTS,
+  pyRound,
+  toStore,
+} from "./param_spec.js";
+
+// ---- Vitalik binary & flash constants (exact match with firmware/src/store.h, synth_parameters.h, wavetable.h, vk_proj.h)
+export const STORE_MAGIC = 0x4B4C5456;       // "VTLK"
+export const SLOT_MAGIC = 0x544F4C53;        // "SLOT"
+export const SLOT_AREA_MAGIC = (SLOT_MAGIC ^ STORE_MAGIC) >>> 0; // 0x1F031805
+export const UWT_MAGIC = 0x54575556;         // "VUWT"
+export const PROJ_MAGIC = 0x4A504B56;        // "VKPJ"
+
+export const NBLOB = 8;
+export const NSLOT = 8;
+export const SLOT_SECT = 4;
+export const SECTOR_SIZE = 4096;
+export const SECTOR_MAX = SECTOR_SIZE - 12;
+export const SLOT_MAX = SLOT_SECT * SECTOR_SIZE - 12;
+
+export const FM1_SETTINGS_AT = 0x000FC000;
+export const FM1_BLOBS_AT = 0x000F4000;
+export const FM1_SLOTS_AT = 0x00097000;
+
+export const SMK_SETTINGS_AT = 0x0009D000;
+export const SMK_BLOBS_AT = 0x0009E000;
+export const SMK_OWNER_AT = 0x000AF000;
+export const SMK_SLOTS_AT = 0x000C2000;
+
+export const VK_NFACT = 12;
+export const VK_NTABLES = 20;
+export const VK_NFRAMES = 16;
+export const VK_UWT_PER_SLOT = 2;
+export const VK_NUWT = NSLOT * VK_UWT_PER_SLOT;        // 16 (U1..U8 dedicated, U9..U16 shared w/ Projects)
+export const VK_UWT_DEDICATED = 8;                     // slots 0..3 -> U1..U8
+export const VK_TOTAL_TABLES = VK_NTABLES + VK_NUWT;   // 36
+export const VK_UWT_NHARM = 120;
+export const VK_UWT_NAME = 16;
+export const VK_UWT_ENTRY_SIZE = 4 + VK_UWT_NAME + VK_NFRAMES * VK_UWT_NHARM * 4; // 7700
+export const VK_UWT_SLOT_SIZE = VK_UWT_ENTRY_SIZE * VK_UWT_PER_SLOT;              // 15400
+
+export const VK_NAME_MAX = 12;
+export const VK_PATCH_VERSION = 2;
+export const FX_N = EFFECTS.length; // 6
+
+const align = (n, a) => Math.ceil(n / a) * a;
+export const OFS_VERSION = 0;
+export const OFS_NAME = 1;
+export const OFS_P = OFS_NAME + VK_NAME_MAX;                            // 13
+export const OFS_MOD_SRC = OFS_P + P_COUNT;                             // 322
+export const OFS_MOD_DST = align(OFS_MOD_SRC + NUM_MOD, 2);             // 338
+export const LINE_SIZE = 2 + 3 * LFO_MAX_POINTS;                        // 50
+export const OFS_LFO = OFS_MOD_DST + 2 * NUM_MOD;                       // 370
+export const OFS_FX = OFS_LFO + NUM_LFO * LINE_SIZE;                    // 570
+export const PATCH_SIZE = align(OFS_FX + FX_N, 2);                      // 576
+export const PER_BLOB = Math.floor(SECTOR_MAX / PATCH_SIZE);            // 7
+export const BLOB_PAYLOAD_SIZE = PER_BLOB * PATCH_SIZE;                 // 4032
+export const NUSER = PER_BLOB * NBLOB;                                  // 56
+export const PACK_FORMAT = "vitalik-flash-v2";
+
+// ---- CRC32 (IEEE 802.3, matches platform.c)
+const CRC_TBL = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? ((c >>> 1) ^ 0xEDB88320) : (c >>> 1);
+  CRC_TBL[i] = c >>> 0;
+}
+
+export function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TBL[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (~c) >>> 0;
+}
+
+// ---- Encoding / String helpers
+export function sanitizeName(name, maxLen, fallback = "IMPORTED") {
+  const s = String(name || "")
+    .toUpperCase()
+    .replace(/[^\x20-\x7E]/g, "")
+    .trim();
+  return (s || fallback).slice(0, maxLen - 1);
+}
+
+export function b64ToBytes(b64) {
+  if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(b64, "base64"));
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function bytesToB64(u8) {
+  if (typeof Buffer !== "undefined") return Buffer.from(u8).toString("base64");
+  let s = "";
+  const chunk = 8192;
+  for (let i = 0; i < u8.length; i += chunk) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+  }
+  return btoa(s);
+}
+
+const clampInt = (v, lo, hi) => {
+  const iv = pyRound(v);
+  return iv < lo ? lo : iv > hi ? hi : iv;
+};
+
+// ---- Radix-2 in-place FFT (N = 2048)
+export const WT_N = 2048;
+
+export function fft(re, im, inverse = false) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  const sign = inverse ? 1 : -1;
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (sign * 2 * Math.PI) / len;
+    const wRe = Math.cos(ang), wIm = Math.sin(ang);
+    const half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let curRe = 1, curIm = 0;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j], uIm = im[i + j];
+        const vRe = re[i + j + half] * curRe - im[i + j + half] * curIm;
+        const vIm = re[i + j + half] * curIm + im[i + j + half] * curRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nRe = curRe * wRe - curIm * wIm;
+        curIm = curRe * wIm + curIm * wRe;
+        curRe = nRe;
+      }
+    }
+  }
+  if (inverse) {
+    for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+  }
+}
+
+// Precomputed 512-point cosine/sine basis for peak normalization (exact match with gen_vitalik.py & vital_import.py)
+const NORM_N = 512;
+const COS_NORM = new Float64Array(NORM_N * VK_UWT_NHARM);
+const SIN_NORM = new Float64Array(NORM_N * VK_UWT_NHARM);
+for (let i = 0; i < NORM_N; i++) {
+  const base = (2 * Math.PI * i) / NORM_N;
+  const off = i * VK_UWT_NHARM;
+  for (let k = 0; k < VK_UWT_NHARM; k++) {
+    const a = base * (k + 1);
+    COS_NORM[off + k] = Math.cos(a);
+    SIN_NORM[off + k] = Math.sin(a);
+  }
+}
+
+// ==============================================================================
+// Wavetable rendering (.vitaltable, embedded .vital wavetables, .wav)
+// ==============================================================================
+function powerScale(t, p) {
+  if (Math.abs(p) < 0.01) return t; // futils::powerScale kMinPower
+  return Math.expm1(p * t) / Math.expm1(p);
+}
+
+function interpKeyframes(kfs, pos) {
+  const sorted = [...kfs].sort((a, b) => (a.position || 0) - (b.position || 0));
+  if (sorted.length === 1 || pos <= (sorted[0].position || 0)) return [sorted[0], sorted[0], 0];
+  const last = sorted[sorted.length - 1];
+  if (pos >= (last.position || 0)) return [last, last, 0];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const p0 = sorted[i].position || 0, p1 = sorted[i + 1].position || 0;
+    if (pos >= p0 && pos <= p1) {
+      return [sorted[i], sorted[i + 1], p1 > p0 ? (pos - p0) / (p1 - p0) : 0];
+    }
+  }
+  return [last, last, 0];
+}
+
+function sampleLinear(arr, pos, wrap = false) {
+  const n = arr.length;
+  if (!n) return 0;
+  if (wrap) {
+    let p = pos % n;
+    if (p < 0) p += n;
+    const i0 = Math.floor(p), i1 = (i0 + 1) % n, f = p - i0;
+    return arr[i0] * (1 - f) + arr[i1] * f;
+  }
+  if (pos <= 0) return arr[0];
+  if (pos >= n - 1) return arr[n - 1];
+  const i0 = Math.floor(pos), f = pos - i0;
+  return arr[i0] * (1 - f) + arr[i0 + 1] * f;
+}
+
+function decodeWaveData(b64) {
+  const raw = b64ToBytes(b64);
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out = new Float64Array(WT_N);
+  if (raw.byteLength === WT_N * 4) {
+    for (let i = 0; i < WT_N; i++) out[i] = dv.getFloat32(i * 4, true);
+  } else if (raw.byteLength === WT_N * 2) {
+    for (let i = 0; i < WT_N; i++) out[i] = dv.getInt16(i * 2, true) / 32768;
+  } else if (raw.byteLength >= 4) {
+    const cnt = raw.byteLength >> 2;
+    const tmp = new Float64Array(cnt);
+    for (let i = 0; i < cnt; i++) tmp[i] = dv.getFloat32(i * 4, true);
+    for (let i = 0; i < WT_N; i++) out[i] = sampleLinear(tmp, (i * (cnt - 1)) / (WT_N - 1));
+  }
+  return out;
+}
+
+// ---- Vital wavetable sources, ported from vital/src/common/wavetable (wave_source.cpp, wave_line_source.cpp,
+// file_source.cpp, wavetable_component.cpp, wavetable_creator.cpp) and common/line_generator.cpp.
+
+// WavetableComponent::interpolate: which keyframes a frame position reads, by interpolation_style
+// (0 none: hold the keyframe at or before the position, 1 linear, 2 cubic).
+function keyframeSpan(kfs, pos, style) {
+  const s = [...kfs].sort((a, b) => (a.position || 0) - (b.position || 0));
+  const n = s.length;
+  let index = 0;
+  for (const k of s) { if (pos < (k.position || 0)) break; index++; }
+  index -= 1;
+  const from = s[Math.min(Math.max(index, 0), n - 1)];
+  if (index < 0 || index >= n - 1 || style === 0) return { mode: "copy", from };
+  const to = s[index + 1];
+  const pf = from.position || 0, pt = to.position || 0;
+  const t = (pos - pf) / (pt - pf);
+  if (style === 2) {
+    const prev = s[index - 1 < 0 ? index + 1 : index - 1];
+    const next = s[index + 2 >= n ? index : index + 2];
+    return { mode: "cubic", prev, from, to, next, t,
+             rp: pf - (prev.position || 0), r: pt - pf, rn: (next.position || 0) - pt };
+  }
+  return { mode: "linear", from, to, t };
+}
+
+function cubicTween(p0, p1, p2, p3, rp, r, rn, t) {
+  const sFrom = rp > 0 ? (p2 - p0) / (1 + rp / r) : 0;
+  const sTo = rn > 0 ? (p3 - p1) / (1 + rn / r) : 0;
+  const d = p2 - p1;
+  return p1 + (p2 - p1) * t + t * (1 - t) * ((1 - t) * (sFrom - d) + t * (d - sTo));
+}
+
+const NRC = WT_N / 2 + 1; // WaveFrame::kNumRealComplex
+
+function toSpectrum(w) {
+  const re = Float64Array.from(w), im = new Float64Array(WT_N);
+  fft(re, im, false);
+  return { re, im };
+}
+
+function fromHalfSpectrum(re, im) { // bins 0..N/2 -> real time-domain frame
+  const R = new Float64Array(WT_N), I = new Float64Array(WT_N);
+  for (let k = 0; k < NRC; k++) {
+    R[k] = re[k]; I[k] = im[k];
+    if (k > 0 && k < WT_N / 2) { R[WT_N - k] = re[k]; I[WT_N - k] = -im[k]; }
+  }
+  I[0] = 0; I[WT_N / 2] = 0;
+  fft(R, I, true);
+  return R;
+}
+
+// arg(conj(X) Y): a half-turn is +pi (a delta at the branch cut would otherwise flip on rounding noise)
+function phaseDelta(X, Y, k) {
+  const d = Math.atan2(X.re[k] * Y.im[k] - X.im[k] * Y.re[k], X.re[k] * Y.re[k] + X.im[k] * Y.im[k]);
+  return Math.abs(d) > Math.PI - 1e-6 ? Math.PI : d;
+}
+
+// WaveSourceKeyframe::linearFrequencyInterpolate
+function linearFrequencyInterpolate(A, B, t) {
+  const re = new Float64Array(NRC), im = new Float64Array(NRC);
+  for (let k = 0; k < NRC; k++) {
+    const af = Math.sqrt(Math.hypot(A.re[k], A.im[k])), at = Math.sqrt(Math.hypot(B.re[k], B.im[k]));
+    let amp = af + (at - af) * t;
+    amp *= amp;
+    const pf = Math.atan2(A.im[k], A.re[k]);
+    const delta = phaseDelta(A, B, k);
+    const ph = af === 0 ? Math.atan2(B.im[k], B.re[k]) : pf + t * delta;
+    re[k] = amp * Math.cos(ph); im[k] = amp * Math.sin(ph);
+  }
+  re[0] = A.re[0] + (B.re[0] - A.re[0]) * t; im[0] = 0;
+  re[NRC - 1] = A.re[NRC - 1] + (B.re[NRC - 1] - A.re[NRC - 1]) * t; im[NRC - 1] = 0;
+  return fromHalfSpectrum(re, im);
+}
+
+// WaveSourceKeyframe::cubicFrequencyInterpolate
+function cubicFrequencyInterpolate(P, A, B, N, rp, r, rn, t) {
+  const re = new Float64Array(NRC), im = new Float64Array(NRC);
+  const mag = (X, k) => Math.hypot(X.re[k], X.im[k]);
+  const arg = (X, k) => Math.atan2(X.im[k], X.re[k]);
+  const dArg = phaseDelta;
+  for (let k = 0; k < NRC; k++) {
+    const ap = Math.sqrt(mag(P, k)), af = Math.sqrt(mag(A, k)), at = Math.sqrt(mag(B, k)), an = Math.sqrt(mag(N, k));
+    let amp = cubicTween(ap, af, at, an, rp, r, rn, t);
+    amp *= amp;
+    const phPrev = arg(P, k);
+    let phFrom = phPrev; if (af) phFrom += dArg(P, A, k);
+    let phTo = phFrom; if (at) phTo += dArg(A, B, k);
+    let phNext = phTo; if (an) phNext += dArg(B, N, k);
+    const ph = cubicTween(phPrev, phFrom, phTo, phNext, rp, r, rn, t);
+    re[k] = amp * Math.cos(ph); im[k] = amp * Math.sin(ph);
+  }
+  for (const k of [0, NRC - 1]) {
+    re[k] = cubicTween(P.re[k], A.re[k], B.re[k], N.re[k], rp, r, rn, t); im[k] = 0;
+  }
+  return fromHalfSpectrum(re, im);
+}
+
+// WaveSource (and Shepard Tone Source): interpolation 0 = time, 1 = frequency (Vital's default)
+function renderWaveSource(comp, waves, spectra, pos) {
+  const kfs = comp.keyframes || [];
+  const sp = keyframeSpan(kfs, pos, Math.round(comp.interpolation_style ?? 1));
+  const freq = Math.round(comp.interpolation ?? 1) === 1;
+  const w = (k) => waves.get(k) || new Float64Array(WT_N);
+  const S = (k) => { if (!spectra.has(k)) spectra.set(k, toSpectrum(w(k))); return spectra.get(k); };
+  if (sp.mode === "copy") return Float64Array.from(w(sp.from));
+  if (sp.mode === "linear") {
+    if (freq) return linearFrequencyInterpolate(S(sp.from), S(sp.to), sp.t);
+    const a = w(sp.from), b = w(sp.to), out = new Float64Array(WT_N);
+    for (let i = 0; i < WT_N; i++) out[i] = a[i] + (b[i] - a[i]) * sp.t;
+    return out;
+  }
+  if (freq) return cubicFrequencyInterpolate(S(sp.prev), S(sp.from), S(sp.to), S(sp.next), sp.rp, sp.r, sp.rn, sp.t);
+  const p = w(sp.prev), a = w(sp.from), b = w(sp.to), q = w(sp.next), out = new Float64Array(WT_N);
+  for (let i = 0; i < WT_N; i++) out[i] = cubicTween(p[i], a[i], b[i], q[i], sp.rp, sp.r, sp.rn, sp.t);
+  return out;
+}
+
+// LineGenerator state from a Line Source keyframe ({ line: { num_points, points, powers, smooth }, pull_power })
+function lineState(kf) {
+  const ln = kf.line || kf; // older/hand-made files may put the line fields on the keyframe itself
+  const pts = ln.points || [0, 1, 1, 0];
+  const pw = ln.powers || [];
+  const n = Math.max(0, Math.min(Math.round(ln.num_points ?? (pts.length >> 1)), pts.length >> 1));
+  const xs = [], ys = [], ps = [];
+  for (let i = 0; i < n; i++) { xs.push(+pts[2 * i]); ys.push(+pts[2 * i + 1]); ps.push(+(pw[i] || 0)); }
+  return { xs, ys, ps, smooth: !!ln.smooth, pull: +(kf.pull_power || 0) };
+}
+
+// LineGenerator::render (loop off) at WaveFrame resolution, then WaveLineSourceKeyframe::render: 1 - 2y
+function renderLine(st) {
+  const out = new Float64Array(WT_N);
+  const n = st.xs.length;
+  if (!n) return out;
+  const pt = (i) => [st.xs[i % n] + (i >= n ? 1 : 0), st.ys[i % n]];
+  let idx = 0, last = pt(0), cur = pt(0), power = 0;
+  for (let i = 0; i < WT_N; i++) {
+    const x = i / (WT_N - 1);
+    let t = 1;
+    if (cur[0] > last[0]) t = (x - last[0]) / (cur[0] - last[0]);
+    if (st.smooth) t = 0.5 * Math.sin((t - 0.5) * Math.PI) + 0.5;
+    t = Math.max(0, Math.min(1, powerScale(t, power)));
+    const y = last[1] + t * (cur[1] - last[1]);
+    out[i] = 1 - 2 * y;
+    while (x > cur[0] && idx < n) {
+      power = st.ps[idx % n];
+      idx++;
+      last = cur;
+      cur = pt(idx);
+      if (idx >= n) break;
+    }
+  }
+  return out;
+}
+
+// WaveLineSourceKeyframe::interpolate: points and powers move between keyframes, t warped by the pull power
+function renderLineSource(comp, pos) {
+  const sp = keyframeSpan(comp.keyframes || [], pos, Math.round(comp.interpolation_style ?? 1));
+  const a = lineState(sp.from);
+  if (sp.mode === "copy") return renderLine(a);
+  const b = lineState(sp.to); // Vital has no cubic line interpolation; cubic falls back to linear
+  if (b.xs.length !== a.xs.length) return renderLine(a);
+  const t = powerScale(sp.t, a.pull - b.pull);
+  const mix = (u, v) => u.map((x, i) => x + (v[i] - x) * t);
+  return renderLine({ xs: mix(a.xs, b.xs), ys: mix(a.ys, b.ys), ps: mix(a.ps, b.ps), smooth: a.smooth });
+}
+
+// FileSource: int16 PCM padded like FileSource::loadBuffer for Catmull-Rom reads
+function decodeFileSourcePcm(b64) {
+  const raw = b64ToBytes(b64 || "");
+  const size = raw.byteLength >> 1;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const buf = new Float64Array(size + 6);
+  for (let i = 0; i < size; i++) buf[i + 1] = dv.getInt16(i * 2, true) / 32768;
+  buf[0] = buf[1];
+  for (let i = 1; i < 6; i++) buf[size + i] = buf[size];
+  return { buf, size };
+}
+
+function fileSample(pcm, position) { // FileSourceKeyframe::getScaledInterpolatedSample
+  const p = Math.max(0, Math.min(pcm.size - 1, position));
+  const s = Math.floor(p), t = p - s, b = pcm.buf;
+  const ht = t * 0.5, ht2 = t * ht, ht3 = ht2 * t, h3t3 = ht3 * 3;
+  return (2 * ht2 - ht3 - ht) * b[s] + (h3t3 - 5 * ht2 + 1) * b[s + 1] +
+         (ht + 4 * ht2 - h3t3) * b[s + 2] + (ht3 - ht2) * b[s + 3];
+}
+
+function fileCycle(pcm, startIndex, ws) {
+  const out = new Float64Array(WT_N);
+  for (let i = 0; i < WT_N; i++) out[i] = fileSample(pcm, startIndex + (i / WT_N) * ws);
+  return out;
+}
+
+// FileSourceKeyframe::render for fade_style 0 wave blend, 1 none, 2 time, 3 frequency
+function renderFileSource(comp, pcm, pos) {
+  const out = new Float64Array(WT_N);
+  if (!pcm || pcm.size <= 0) return out;
+  const ws = +(comp.window_size || WT_N);
+  const kfs = comp.keyframes || [];
+  let sp = 0, wf = 1;
+  if (kfs.length) {
+    const s = keyframeSpan(kfs, pos, Math.round(comp.interpolation_style ?? 1));
+    const k0 = s.from, k1 = s.mode === "copy" ? s.from : s.to, t = s.mode === "copy" ? 0 : s.t;
+    sp = (+k0.start_position || 0) + ((+k1.start_position || 0) - (+k0.start_position || 0)) * t;
+    wf = (+(k0.window_fade ?? 1)) + ((+(k1.window_fade ?? 1)) - (+(k0.window_fade ?? 1))) * t;
+  }
+  const fade = Math.round(comp.fade_style ?? 0);
+  let frame;
+  if (fade === 0) {
+    const ratio = ws / WT_N;
+    const start = Math.floor(sp / ratio + ws / 2 + WT_N / 2) % WT_N;
+    frame = out;
+    for (let i = 0; i < WT_N; i++) frame[(start + i) % WT_N] = fileSample(pcm, sp + (i / WT_N) * ws);
+    const fadeSamples = Math.floor(wf * WT_N);
+    const fadeSize = fadeSamples * ratio;
+    for (let i = 0; i < fadeSamples; i++) {
+      const t = fadeSamples > 1 ? i / (fadeSamples - 1) : 0;
+      const f = 0.5 + 0.5 * Math.cos(Math.PI * t);
+      const wi = (start + i) % WT_N;
+      frame[wi] += (fileSample(pcm, sp + ws + t * fadeSize) - frame[wi]) * f;
+    }
+  } else {
+    const cycles = sp / ws, c0 = Math.floor(cycles), tr = cycles - c0;
+    const a = fileCycle(pcm, c0 * ws, ws);
+    if (fade === 1) frame = a;
+    else {
+      const b = fileCycle(pcm, (c0 + 1) * ws, ws);
+      if (fade === 2) { frame = a; for (let i = 0; i < WT_N; i++) frame[i] += (b[i] - a[i]) * tr; }
+      else frame = linearFrequencyInterpolate(toSpectrum(a), toSpectrum(b), tr);
+    }
+  }
+  if (comp.normalize_mult ?? true) { // WaveFrame::normalize(normalize_gain)
+    let mx = 0;
+    for (let i = 0; i < WT_N; i++) mx = Math.max(mx, Math.abs(frame[i]));
+    const g = 1 / Math.max(comp.normalize_gain ? 1e-7 : 1, mx);
+    for (let i = 0; i < WT_N; i++) frame[i] *= g;
+  }
+  return frame;
+}
+
+function applyModifier(frame, comp, pos) {
+  const kfs = comp.keyframes || [];
+  if (!kfs.length) return frame;
+  const [k0, k1, t] = interpKeyframes(kfs, pos);
+  const kv = (name, def = 0) => (k0[name] ?? def) * (1 - t) + (k1[name] ?? def) * t;
+  const type = comp.type || "";
+
+  if (type === "Wave Folder") {
+    const boost = Math.max(1, kv("fold_boost", 1));
+    const out = new Float64Array(WT_N);
+    for (let i = 0; i < WT_N; i++) {
+      const m = ((frame[i] * boost + 1) % 4 + 4) % 4;
+      out[i] = Math.abs(m - 2) - 1;
+    }
+    return out;
+  }
+  if (type === "Wave Warp") {
+    const hp = kv("horizontal_power", 0), vp = kv("vertical_power", 0);
+    const hAsym = !!comp.horizontal_asymmetric, vAsym = !!comp.vertical_asymmetric;
+    const out = new Float64Array(WT_N);
+    for (let i = 0; i < WT_N; i++) {
+      const u = i / WT_N;
+      const uw = hAsym
+        ? powerScale(u, hp)
+        : (u < 0.5 ? 0.5 * powerScale(2 * u, hp) : 1 - 0.5 * powerScale(2 * (1 - u), hp));
+      let y = sampleLinear(frame, uw * WT_N, true);
+      if (Math.abs(vp) > 1e-4) {
+        if (vAsym) y = 2 * powerScale(Math.max(0, Math.min(1, 0.5 * (y + 1))), vp) - 1;
+        else y = Math.sign(y) * powerScale(Math.max(0, Math.min(1, Math.abs(y))), vp);
+      }
+      out[i] = y;
+    }
+    return out;
+  }
+  if (type === "Wave Window") {
+    const left = Math.max(0, Math.min(0.5, kv("left_position", 0)));
+    const right = Math.max(0.5, Math.min(1, kv("right_position", 1)));
+    const out = new Float64Array(WT_N);
+    for (let i = 0; i < WT_N; i++) {
+      const u = i / WT_N;
+      let w = 1;
+      if (left > 1e-5 && u < left) w = 0.5 - 0.5 * Math.cos(Math.PI * u / left);
+      else if (right < 1 - 1e-5 && u > right) w = 0.5 - 0.5 * Math.cos(Math.PI * (1 - u) / (1 - right));
+      out[i] = frame[i] * w;
+    }
+    return out;
+  }
+  if (type === "Phase Shift" || type === "Frequency Filter") {
+    const re = Float64Array.from(frame);
+    const im = new Float64Array(WT_N);
+    fft(re, im, false);
+    if (type === "Phase Shift") {
+      const ph = kv("phase", 0), mix = kv("mix", 1), style = Math.round(comp.style || 0);
+      for (let k = 1; k <= WT_N / 2; k++) {
+        const mag = Math.hypot(re[k], im[k]), ang = Math.atan2(im[k], re[k]);
+        let nr = re[k], ni = im[k];
+        if (style === 0) {
+          const c = Math.cos(ph * k), s = Math.sin(ph * k);
+          nr = re[k] * ((1 - mix) + mix * c) - im[k] * (mix * s);
+          ni = re[k] * (mix * s) + im[k] * ((1 - mix) + mix * c);
+        } else if (style === 1) {
+          const a = (k & 1) ? -ph : ph, c = Math.cos(a), s = Math.sin(a);
+          nr = re[k] * ((1 - mix) + mix * c) - im[k] * (mix * s);
+          ni = re[k] * (mix * s) + im[k] * ((1 - mix) + mix * c);
+        } else if (style === 2) {
+          nr = mag * ((1 - mix) * Math.cos(ang) + mix * Math.cos(ph * k));
+          ni = mag * ((1 - mix) * Math.sin(ang) + mix * Math.sin(ph * k));
+        } else {
+          nr = mag * Math.cos(ph);
+          ni = mag * Math.sin(ph);
+        }
+        re[k] = nr; im[k] = ni;
+        if (k < WT_N / 2) { re[WT_N - k] = nr; im[WT_N - k] = -ni; }
+      }
+    } else {
+      const cutoff = kv("cutoff", 4), shape = kv("shape", 0.5), style = Math.round(comp.style || 0);
+      const c = Math.pow(2, cutoff), slope = 1 + shape * 16;
+      re[0] = 0; im[0] = 0;
+      for (let k = 1; k <= WT_N / 2; k++) {
+        let g = 1;
+        if (style === 0) g = Math.max(0, Math.min(1, 1 - (k - c) / Math.max(1, c / slope)));
+        else if (style === 1) g = Math.max(0, Math.min(1, (k - c) / Math.max(1, c / slope)));
+        else if (style === 2) {
+          const z = (k - c) / Math.max(1, c * (1.1 - shape));
+          g = Math.exp(-0.5 * z * z);
+        } else g = 0.5 + 0.5 * Math.cos(Math.PI * k / Math.max(1, c));
+        re[k] *= g; im[k] *= g;
+        if (k < WT_N / 2) { re[WT_N - k] *= g; im[WT_N - k] *= g; }
+      }
+    }
+    fft(re, im, true);
+    return re;
+  }
+  if (type === "Slew Limiter") {
+    const up = kv("up_run_rise", 0), dn = kv("down_run_rise", 0);
+    const maxUp = up > 1e-4 ? 2 / (up * WT_N) : 10, maxDn = dn > 1e-4 ? 2 / (dn * WT_N) : 10;
+    const out = Float64Array.from(frame);
+    for (let pass = 0; pass < 2; pass++) {
+      let cur = out[WT_N - 1];
+      for (let i = 0; i < WT_N; i++) {
+        const d = out[i] - cur;
+        cur = d > maxUp ? cur + maxUp : d < -maxDn ? cur - maxDn : out[i];
+        out[i] = cur;
+      }
+    }
+    return out;
+  }
+  return frame;
+}
+
+export function renderVitalWavetable(wtJson) {
+  const name = sanitizeName(wtJson.name || "VITAL WT", VK_UWT_NAME);
+  const groups = (wtJson.groups || []).filter((g) => (g.components || []).length);
+  const frames = Array.from({ length: VK_NFRAMES }, () => new Float64Array(WT_N));
+
+  for (const grp of groups) {
+    const comps = grp.components;
+    const cache = comps.map((c) => {
+      if (c.type === "Audio File Source") return decodeFileSourcePcm(c.audio_file);
+      if (c.type === "Wave Source" || c.type === "Shepard Tone Source") {
+        const waves = new Map();
+        for (const kf of c.keyframes || []) if (kf.wave_data) waves.set(kf, decodeWaveData(kf.wave_data));
+        return { waves, spectra: new Map() };
+      }
+      return null;
+    });
+
+    for (let fi = 0; fi < VK_NFRAMES; fi++) {
+      const pos = Math.round((fi * 255) / (VK_NFRAMES - 1)); // Vitalik frame fi <- Vital wave frame 17 * fi
+      let gframe = new Float64Array(WT_N);
+      for (let ci = 0; ci < comps.length; ci++) { // a source replaces the group's frame, a modifier reshapes it
+        const comp = comps[ci], type = comp.type || "", kfs = comp.keyframes || [];
+        if (type === "Wave Source" || type === "Shepard Tone Source") {
+          if (kfs.length) gframe = renderWaveSource(comp, cache[ci].waves, cache[ci].spectra, pos);
+        } else if (type === "Audio File Source") {
+          gframe = renderFileSource(comp, cache[ci], pos);
+        } else if (type === "Line Source") {
+          if (kfs.length) gframe = renderLineSource(comp, pos);
+        } else {
+          gframe = applyModifier(gframe, comp, pos);
+        }
+      }
+      for (let i = 0; i < WT_N; i++) frames[fi][i] += gframe[i] / Math.max(1, groups.length); // groups average
+    }
+  }
+  if (wtJson.remove_all_dc ?? true) {
+    for (let fi = 0; fi < VK_NFRAMES; fi++) {
+      let mean = 0;
+      for (let i = 0; i < WT_N; i++) mean += frames[fi][i];
+      mean /= WT_N;
+      for (let i = 0; i < WT_N; i++) frames[fi][i] -= mean;
+    }
+  }
+  return { name, frames };
+}
+
+export function wavBytesToFrames(u8, frameSize = 2048) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  if (u8.byteLength < 44 || String.fromCharCode(...u8.subarray(0, 4)) !== "RIFF" ||
+      String.fromCharCode(...u8.subarray(8, 12)) !== "WAVE") {
+    throw new Error("Not a valid RIFF/WAVE file");
+  }
+  let pos = 12, fmt = 1, nch = 1, bits = 16, dataOff = 0, dataLen = 0;
+  while (pos + 8 <= u8.byteLength) {
+    const id = String.fromCharCode(u8[pos], u8[pos + 1], u8[pos + 2], u8[pos + 3]);
+    const sz = dv.getUint32(pos + 4, true);
+    if (id === "fmt " && sz >= 16) {
+      fmt = dv.getUint16(pos + 8, true);
+      nch = dv.getUint16(pos + 10, true);
+      bits = dv.getUint16(pos + 22, true);
+      if (fmt === 0xFFFE && sz >= 26) fmt = dv.getUint16(pos + 32, true);
+    } else if (id === "data") {
+      dataOff = pos + 8;
+      dataLen = Math.min(sz, u8.byteLength - dataOff);
+      break;
+    }
+    pos += 8 + sz + (sz & 1);
+  }
+  if (!dataLen) throw new Error("WAV has no data chunk");
+  const bps = bits >> 3;
+  const nTotal = Math.floor(dataLen / (bps * nch));
+  const mono = new Float64Array(nTotal);
+  for (let i = 0; i < nTotal; i++) {
+    let acc = 0;
+    for (let ch = 0; ch < nch; ch++) {
+      const o = dataOff + (i * nch + ch) * bps;
+      if (fmt === 3 && bits === 32) acc += dv.getFloat32(o, true);
+      else if (fmt === 1 && bits === 16) acc += dv.getInt16(o, true) / 32768;
+      else if (fmt === 1 && bits === 8) acc += (u8[o] - 128) / 128;
+      else if (fmt === 1 && bits === 24) {
+        let v = u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16);
+        if (v >= 0x800000) v -= 0x1000000;
+        acc += v / 8388608;
+      } else if (fmt === 1 && bits === 32) acc += dv.getInt32(o, true) / 2147483648;
+      else throw new Error(`Unsupported WAV format (tag=${fmt}, bits=${bits})`);
+    }
+    mono[i] = acc / nch;
+  }
+  let fs = frameSize;
+  if (nTotal < fs) fs = [1024, 512, 256, 128].find((c) => nTotal >= c) || Math.max(1, nTotal);
+  const nIn = Math.max(1, Math.floor(nTotal / fs));
+  const frames = [];
+  for (let f = 0; f < VK_NFRAMES; f++) {
+    const idx = nIn > 1 ? (f * (nIn - 1)) / (VK_NFRAMES - 1) : 0;
+    const i0 = Math.floor(idx), i1 = Math.min(nIn - 1, i0 + 1), fr = idx - i0;
+    const cy = new Float64Array(WT_N);
+    for (let i = 0; i < WT_N; i++) {
+      const s = (i * (fs - 1)) / (WT_N - 1);
+      const a = sampleLinear(mono.subarray(i0 * fs, (i0 + 1) * fs), s);
+      const b = sampleLinear(mono.subarray(i1 * fs, (i1 + 1) * fs), s);
+      cy[i] = a * (1 - fr) + b * fr;
+    }
+    let mean = 0;
+    for (let i = 0; i < WT_N; i++) mean += cy[i];
+    mean /= WT_N;
+    for (let i = 0; i < WT_N; i++) cy[i] -= mean;
+    frames.push(cy);
+  }
+  return frames;
+}
+
+export function framesToUwtSpec(frames) {
+  // One gain for the whole table (its loudest frame peaks at 0.9 FS): the frames keep their relative levels,
+  // as Vital plays them, instead of each frame being normalized on its own.
+  const spec = new Int16Array(VK_NFRAMES * VK_UWT_NHARM * 2);
+  const re = new Float64Array(WT_N), im = new Float64Array(WT_N);
+  const hRe = new Float64Array(VK_NFRAMES * VK_UWT_NHARM), hIm = new Float64Array(VK_NFRAMES * VK_UWT_NHARM);
+  let pk = 0;
+  for (let fi = 0; fi < VK_NFRAMES; fi++) {
+    const x = frames[fi], h = fi * VK_UWT_NHARM;
+    let mean = 0;
+    for (let i = 0; i < WT_N; i++) mean += x[i];
+    mean /= WT_N;
+    for (let i = 0; i < WT_N; i++) { re[i] = x[i] - mean; im[i] = 0; }
+    fft(re, im, false);
+    const scale = 2 / WT_N;
+    for (let k = 0; k < VK_UWT_NHARM; k++) {
+      hRe[h + k] = re[k + 1] * scale;
+      hIm[h + k] = -im[k + 1] * scale;
+    }
+    for (let i = 0; i < NORM_N; i++) {
+      let y = 0;
+      const off = i * VK_UWT_NHARM;
+      for (let k = 0; k < VK_UWT_NHARM; k++) y += COS_NORM[off + k] * hRe[h + k] + SIN_NORM[off + k] * hIm[h + k];
+      const ay = Math.abs(y);
+      if (ay > pk) pk = ay;
+    }
+  }
+  if (pk > 1e-7) {
+    const g = (0.9 * 32767) / pk;
+    for (let j = 0; j < VK_NFRAMES * VK_UWT_NHARM; j++) {
+      spec[2 * j] = clampInt(hRe[j] * g, -32767, 32767);
+      spec[2 * j + 1] = clampInt(hIm[j] * g, -32767, 32767);
+    }
+  }
+  return spec;
+}
+
+export function specFingerprint(spec) {
+  const u8 = new Uint8Array(spec.buffer, spec.byteOffset, spec.byteLength);
+  let h1 = crc32(u8), h2 = 2166136261;
+  for (let i = 0; i < u8.length; i += 3) h2 = Math.imul(h2 ^ u8[i], 16777619) >>> 0;
+  return `${h1.toString(16).padStart(8, "0")}_${h2.toString(16).padStart(8, "0")}`;
+}
+
+// Reconstruct time-domain waveform from Vitalik's 120-harmonic Q15 spectrum for visualization / WAV export
+export function uwtSpecToWaveform(spec, frameIdx, numSamples = 256) {
+  const out = new Float32Array(numSamples);
+  const f = Math.max(0, Math.min(VK_NFRAMES - 1, frameIdx));
+  const base = f * VK_UWT_NHARM * 2;
+  const inv = 1 / 32767;
+  // Use inverse FFT when numSamples is a power of 2 >= 256 for speed
+  if (numSamples >= 256 && (numSamples & (numSamples - 1)) === 0) {
+    const re = new Float64Array(numSamples);
+    const im = new Float64Array(numSamples);
+    const maxH = Math.min(VK_UWT_NHARM, (numSamples >> 1) - 1);
+    for (let k = 1; k <= maxH; k++) {
+      const a = spec[base + 2 * (k - 1)] * inv;
+      const b = spec[base + 2 * (k - 1) + 1] * inv;
+      // x[n] = sum a cos(w) + b sin(w) = IFFT of N/2 * (a - i b) at +k and N/2 * (a + i b) at N-k
+      re[k] = 0.5 * a * numSamples;
+      im[k] = -0.5 * b * numSamples;
+      re[numSamples - k] = 0.5 * a * numSamples;
+      im[numSamples - k] = 0.5 * b * numSamples;
+    }
+    fft(re, im, true);
+    for (let i = 0; i < numSamples; i++) out[i] = re[i];
+    return out;
+  }
+  for (let i = 0; i < numSamples; i++) {
+    const baseAng = (2 * Math.PI * i) / numSamples;
+    let s = 0;
+    for (let k = 0; k < VK_UWT_NHARM; k++) {
+      const a = baseAng * (k + 1);
+      s += spec[base + 2 * k] * Math.cos(a) + spec[base + 2 * k + 1] * Math.sin(a);
+    }
+    out[i] = s * inv;
+  }
+  return out;
+}
+
+// Export a Vitalik UWT spectrum back out as a 16-frame x 2048-sample 32-bit float WAV (Serum/Vital compatible)
+export function uwtSpecToWavBytes(spec, sampleRate = 44100) {
+  const totalSamples = VK_NFRAMES * WT_N;
+  const dataBytes = totalSamples * 4;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const dv = new DataView(buf);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  dv.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 3, true);          // IEEE float
+  dv.setUint16(22, 1, true);          // mono
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * 4, true);
+  dv.setUint16(32, 4, true);
+  dv.setUint16(34, 32, true);
+  writeStr(36, "data");
+  dv.setUint32(40, dataBytes, true);
+  let off = 44;
+  for (let f = 0; f < VK_NFRAMES; f++) {
+    const wf = uwtSpecToWaveform(spec, f, WT_N);
+    for (let i = 0; i < WT_N; i++) {
+      dv.setFloat32(off, wf[i], true);
+      off += 4;
+    }
+  }
+  return new Uint8Array(buf);
+}
+
+// ==============================================================================
+// Vital preset (.vital) -> Vitalik vk_patch_t (576 bytes, v2)
+// Exact parity with Vitalik/tools/vital_import.py
+// ==============================================================================
+const VITAL_NUM_EFFECTS = VITAL_EFFECTS.length;
+
+export function decodeFloatToOrder(code, size) {
+  let c = Math.trunc(code);
+  const order = Array.from({ length: size }, (_, i) => i);
+  for (let i = 0; i < size; i++) {
+    const remaining = size - i;
+    const index = remaining - 1;
+    const inversions = ((c % remaining) + remaining) % remaining;
+    c = Math.trunc(c / remaining);
+    const placement = order[index - inversions];
+    for (let j = index - inversions; j < index; j++) order[j] = order[j + 1];
+    order[index] = placement;
+  }
+  return order;
+}
+
+const BUILTIN_SHAPES = {
+  sine: 0,
+  sin: 0,
+  triangle: 51,
+  tri: 51,
+  init: 102,
+  saw: 102,
+  "init saw": 102,
+  square: 153,
+};
+
+export function matchBuiltinTable(wtJson) {
+  const nm = String(wtJson?.name || "").trim().toLowerCase();
+  if (nm in BUILTIN_SHAPES) return [0, BUILTIN_SHAPES[nm]];
+  if (nm === "basic shapes") return [0, null];
+  return null;
+}
+
+function evalLineOnGrid(xs, ys, pw, grid) {
+  const n = xs.length;
+  const out = new Float64Array(grid.length);
+  let seg = 0;
+  for (let gi = 0; gi < grid.length; gi++) {
+    const g = grid[gi];
+    while (seg < n - 2 && xs[seg + 1] <= g) seg++;
+    const x0 = xs[seg], x1 = xs[seg + 1];
+    const y0 = ys[seg], y1 = ys[seg + 1];
+    const t = x1 > x0 ? (g - x0) / (x1 - x0) : 1.0;
+    const p = pw[seg];
+    const curved = Math.abs(p) < 1e-4 ? t : Math.expm1(p * t) / Math.expm1(p);
+    out[gi] = y0 + (y1 - y0) * curved;
+  }
+  return out;
+}
+
+function reduceLine(xsIn, ysIn, pwIn, maxPts) {
+  const G = 1024;
+  const grid = new Float64Array(G);
+  const weight = new Float64Array(G);
+  for (let i = 0; i < G; i++) {
+    grid[i] = (i + 0.5) / G;
+    weight[i] = 1.5 - grid[i];
+  }
+  const ref = evalLineOnGrid(xsIn, ysIn, pwIn, grid);
+  const xs = [...xsIn], ys = [...ysIn], pw = [...pwIn];
+  while (xs.length > maxPts) {
+    let best = 1, bestErr = Infinity;
+    for (let i = 1; i < xs.length - 1; i++) {
+      const tx = xs.slice(0, i).concat(xs.slice(i + 1));
+      const ty = ys.slice(0, i).concat(ys.slice(i + 1));
+      const tp = pw.slice(0, i).concat(pw.slice(i + 1));
+      const cur = evalLineOnGrid(tx, ty, tp, grid);
+      let err = 0;
+      for (let g = 0; g < G; g++) err += Math.abs(cur[g] - ref[g]) * weight[g];
+      err /= G;
+      if (err < bestErr) { best = i; bestErr = err; }
+    }
+    xs.splice(best, 1);
+    ys.splice(best, 1);
+    pw.splice(best, 1);
+  }
+  return [xs, ys, pw];
+}
+
+export function packLine(lfo, notes, which) {
+  let xs, ys, pw, smooth;
+  if (!lfo || typeof lfo !== "object" || !Array.isArray(lfo.points)) {
+    xs = [0.0, 0.5, 1.0];
+    ys = [1.0, 0.0, 1.0];
+    pw = [0.0, 0.0, 0.0];
+    smooth = false;
+  } else {
+    const npts = Math.trunc(lfo.num_points ?? (lfo.points.length >> 1));
+    xs = []; ys = [];
+    for (let i = 0; i < npts; i++) {
+      xs.push(Number(lfo.points[2 * i] ?? 0));
+      ys.push(Number(lfo.points[2 * i + 1] ?? 0));
+    }
+    pw = (lfo.powers || []).slice(0, npts).map(Number);
+    while (pw.length < xs.length) pw.push(0.0);
+    smooth = !!lfo.smooth;
+    if (xs.length > LFO_MAX_POINTS) {
+      notes.push(`${which}: ${xs.length} points reduced to ${LFO_MAX_POINTS}`);
+      [xs, ys, pw] = reduceLine(xs, ys, pw, LFO_MAX_POINTS);
+    }
+  }
+  const n = xs.length;
+  const out = new Uint8Array(LINE_SIZE);
+  out[0] = n;
+  out[1] = smooth ? 1 : 0;
+  let clampedPow = false;
+  for (let i = 0; i < n; i++) {
+    out[2 + i] = clampInt(xs[i] * 255, 0, 255);
+    out[2 + LFO_MAX_POINTS + i] = clampInt(ys[i] * 255, 0, 255);
+    if (Math.abs(pw[i]) * 8 > 127) clampedPow = true;
+    const pb = clampInt(pw[i] * 8, -127, 127);
+    out[2 + 2 * LFO_MAX_POINTS + i] = pb & 0xFF;
+  }
+  if (clampedPow) notes.push(`${which}: a curve power beyond +-15.9 clamped`);
+  return out;
+}
+
+function parseVersion(v) {
+  const parts = String(v || "1.0.0").split(".").slice(0, 3).map((x) => parseInt(x, 10));
+  if (parts.some((n) => Number.isNaN(n))) return [1, 0, 0];
+  while (parts.length < 3) parts.push(0);
+  return parts;
+}
+
+function versionLt(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return false;
+}
+
+function updateFromOlderVersion(s, versionStr) {
+  const v = parseVersion(versionStr);
+  if (versionLt(v, [0, 8, 1])) {
+    for (let i = 0; i < 4; i++) s[`lfo_${i}_smooth_mode`] = 0.0;
+  }
+  if (versionLt(v, [0, 9, 0])) {
+    const mods = Array.isArray(s.modulations) ? s.modulations : [];
+    for (const f of [1, 2]) {
+      if (s[`filter_${f}_model`] === 4) {
+        s[`filter_${f}_blend`] = 0.0;
+        s[`filter_${f}_style`] = 0.0;
+        for (let idx = 0; idx < mods.length; idx++) {
+          const m = mods[idx];
+          if (m && typeof m === "object" && m.destination === `filter_${f}_blend`) {
+            s[`modulation_${idx + 1}_amount`] = 0.0;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Vital restores the mod wheel saved in a preset; Vitalik's wheel is live MIDI and starts at 0. Each modulation
+// from the wheel adds its output at the saved position to its destination's value (ModulationConnectionProcessor:
+// (source - bipolar / 2) x amount x range, or the power-morphed form), so the preset sounds as saved.
+export function bakeSavedModWheel(s, notes) {
+  const w = s.mod_wheel;
+  if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) return;
+  const mods = Array.isArray(s.modulations) ? s.modulations : [];
+  for (let idx = 0; idx < mods.length; idx++) {
+    const m = mods[idx];
+    if (!m || typeof m !== "object" || m.source !== "mod_wheel" || !(m.destination in PINDEX)) continue;
+    const g = (f, d = 0) => { const v = s[`modulation_${idx + 1}_${f}`]; return typeof v === "number" ? v : d; };
+    const amt = Math.max(-1, Math.min(1, g("amount")));
+    if (Math.abs(amt) < 1e-6 || g("bypass") >= 0.5) continue;
+    const bip = g("bipolar") >= 0.5 ? 1 : 0, power = -g("power");
+    let v;
+    if (Math.abs(power) >= 0.01) {
+      const shift = w * (bip + 1) - bip;
+      v = Math.sign(shift) * powerScale(Math.abs(shift), power) * (1 - bip * 0.5);
+    } else v = w - bip * 0.5;
+    const dst = m.destination, spec = PARAMS[PINDEX[dst]].spec;
+    const base = typeof s[dst] === "number" && Number.isFinite(s[dst]) ? s[dst] : spec.default;
+    s[dst] = Math.max(spec.min, Math.min(spec.max, base + v * amt * (spec.max - spec.min)));
+    notes.push(`mod wheel saved at ${w.toFixed(2)}: ${dst} set to ${+s[dst].toPrecision(3)} (the wheel adds on top)`);
+  }
+}
+
+export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {}) {
+  const preferBuiltin = !!opts.preferBuiltin;
+  const s = { ...(vitalJson.settings || {}) };
+  const name = sanitizeName(vitalJson.preset_name || fallbackName, VK_NAME_MAX);
+  const versionStr = String(vitalJson.synth_version || "1.0.0");
+  updateFromOlderVersion(s, versionStr);
+
+  const notes = [];
+  const usedWtNames = [];
+  bakeSavedModWheel(s, notes);
+  const p = new Int8Array(P_COUNT);
+
+  const num = (key) => {
+    const v = s[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  };
+
+  // 1. All 309 parameters
+  for (let i = 0; i < P_COUNT; i++) {
+    const { id: full, spec } = PARAMS[i];
+    let v = spec.vital ? num(full) : null;
+    if (v === null) {
+      v = spec.default;
+    } else if (v < spec.min - 1e-6 || v > spec.max + 1e-6) {
+      if (full.endsWith("unison_voices") || full === "polyphony") {
+        notes.push(`${full} ${v} clamped to ${spec.max}`);
+      } else if (!full.endsWith("_tempo") && num(full.split("_")[0] + "_on") !== 0.0) {
+        notes.push(`${full} ${v} outside ${spec.min}..${spec.max}, clamped`);
+      }
+    }
+    p[i] = toStore(spec, v);
+  }
+
+  // 2. Oscillators: wavetables & pre-0.9 filter routing
+  const wts = Array.isArray(vitalJson.settings?.wavetables) ? vitalJson.settings.wavetables : [];
+  for (let o = 0; o < NUM_OSC; o++) {
+    const pre = `osc_${o + 1}_`;
+    let tbl = 0, frame = BUILTIN_SHAPES.init;
+    if (p[PINDEX[pre + "on"]] && o < wts.length && wts[o] && typeof wts[o] === "object") {
+      const bi = matchBuiltinTable(wts[o]);
+      if (bi !== null && (preferBuiltin || bi[1] !== null)) {
+        [tbl, frame] = bi;
+      } else {
+        const { name: wtName, frames } = renderVitalWavetable(wts[o]);
+        const allocated = allocUwt ? allocUwt(wtName, framesToUwtSpec(frames)) : null;
+        if (allocated !== null && allocated !== undefined) {
+          tbl = VK_NTABLES + allocated;
+          frame = null;
+          usedWtNames.push(`O${o + 1}:U${allocated + 1}(${wtName})`);
+        } else {
+          [tbl, frame] = bi !== null ? bi : [0, BUILTIN_SHAPES.init];
+          notes.push(`osc ${o + 1} wavetable '${wtName}': user table slots full, BASIC SHAPES used`);
+        }
+      }
+    }
+    if (frame !== null) {
+      p[PINDEX[pre + "wave_frame"]] = toStore(PARAMS[PINDEX[pre + "wave_frame"]].spec, frame);
+    }
+    p[PINDEX[pre + "wavetable"]] = tbl;
+
+    if (num(pre + "destination") === null) {
+      const i1 = num(`filter_1_osc${o + 1}_input`), i2 = num(`filter_2_osc${o + 1}_input`);
+      if (i1 !== null || i2 !== null) {
+        const a = (i1 || 0) >= 0.5, b = (i2 || 0) >= 0.5;
+        p[PINDEX[pre + "destination"]] = a && b ? 2 : a ? 0 : b ? 1 : 3;
+      }
+    }
+  }
+
+  if ((num("sample_on") || 0) >= 0.5) {
+    const sm = s.sample || {};
+    const sname = typeof sm === "object" && sm ? String(sm.name || "") : "";
+    if (!sname.toLowerCase().includes("noise")) {
+      notes.push(`sample '${sname || "?"}' plays as white noise`);
+    }
+  }
+
+  // 3. Modulations compacted into 16 slots
+  const modSrc = new Uint8Array(NUM_MOD);
+  const modDst = new Uint16Array(NUM_MOD);
+  const mods = Array.isArray(s.modulations) ? s.modulations : [];
+  let slot = 0;
+  const skipped = Object.create(null);
+  const mf = MODULATION_FIELDS.map((f) => f.id);
+
+  for (let idx = 0; idx < mods.length; idx++) {
+    const m = mods[idx];
+    if (!m || typeof m !== "object") continue;
+    const srcName = m.source || "", dstName = m.destination || "";
+    if (!srcName || !dstName) continue;
+    const amt = num(`modulation_${idx + 1}_amount`) || 0.0;
+    if (Math.abs(amt) < 1e-6 || (num(`modulation_${idx + 1}_bypass`) || 0) >= 0.5) continue;
+
+    let why = null;
+    const srcIdx = SOURCES.indexOf(srcName);
+    if (srcIdx < 0) why = `source ${srcName}`;
+    else if (!(dstName in PINDEX)) why = `destination ${dstName}`;
+    else if (!(PARAMS[PINDEX[dstName]].spec.flags & FLAG_MOD)) why = `destination ${dstName} (not modulatable here)`;
+    else if (slot >= NUM_MOD) why = "more than 16";
+
+    if (why) {
+      skipped[why] = (skipped[why] || 0) + 1;
+      continue;
+    }
+    modSrc[slot] = srcIdx;
+    modDst[slot] = 1 + PINDEX[dstName];
+    for (const f of mf) {
+      const dstPIdx = PINDEX[`modulation_${slot + 1}_${f}`];
+      const spec = PARAMS[dstPIdx].spec;
+      const v = num(`modulation_${idx + 1}_${f}`);
+      p[dstPIdx] = toStore(spec, v === null ? spec.default : v);
+    }
+    const lm = m.line_mapping;
+    if (lm && typeof lm === "object" && Array.isArray(lm.points)) {
+      const pts = lm.points.map((x) => Math.round(Number(x) * 10000) / 10000);
+      if (pts.length !== 4 || pts[0] !== 0 || pts[1] !== 1 || pts[2] !== 1 || pts[3] !== 0) {
+        notes.push(`modulation ${srcName} -> ${dstName}: its remap curve is dropped (linear)`);
+      }
+    }
+    if ((num(`modulation_${idx + 1}_stereo`) || 0) >= 0.5) {
+      notes.push(`modulation ${srcName} -> ${dstName}: stereo dropped`);
+    }
+    slot++;
+  }
+
+  for (const f of mf) {
+    for (let k = slot; k < NUM_MOD; k++) {
+      const dstPIdx = PINDEX[`modulation_${k + 1}_${f}`];
+      const spec = PARAMS[dstPIdx].spec;
+      p[dstPIdx] = toStore(spec, spec.default);
+    }
+  }
+  for (const why of Object.keys(skipped).sort()) {
+    notes.push(`${skipped[why]} modulation(s) skipped: ${why}`);
+  }
+
+  // 4. LFO shapes
+  const lfos = Array.isArray(s.lfos) ? s.lfos : [];
+  const lineBytes = new Uint8Array(NUM_LFO * LINE_SIZE);
+  for (let n = 0; n < NUM_LFO; n++) {
+    lineBytes.set(packLine(n < lfos.length ? lfos[n] : null, notes, `lfo ${n + 1}`), n * LINE_SIZE);
+  }
+
+  // 5. Effect chain order
+  const order = decodeFloatToOrder(num("effect_chain_order") || 0.0, VITAL_NUM_EFFECTS);
+  const fxOrder = new Uint8Array(FX_N);
+  let fxw = 0;
+  for (const e of order) {
+    const idx = EFFECTS.indexOf(VITAL_EFFECTS[e]);
+    if (idx >= 0 && fxw < FX_N) fxOrder[fxw++] = idx;
+  }
+  for (const fx of ["compressor", "phaser", "filter_fx"]) {
+    if ((num(`${fx}_on`) || 0) >= 0.5) {
+      notes.push(`${fx} is on in Vital; Vitalik has none (skipped)`);
+    }
+  }
+
+  // 6. Pack 576-byte vk_patch_t
+  const raw = new Uint8Array(PATCH_SIZE);
+  const dv = new DataView(raw.buffer);
+  raw[OFS_VERSION] = VK_PATCH_VERSION;
+  for (let i = 0; i < Math.min(name.length, VK_NAME_MAX - 1); i++) raw[OFS_NAME + i] = name.charCodeAt(i);
+  raw.set(new Uint8Array(p.buffer), OFS_P);
+  raw.set(modSrc, OFS_MOD_SRC);
+  for (let i = 0; i < NUM_MOD; i++) dv.setUint16(OFS_MOD_DST + 2 * i, modDst[i], true);
+  raw.set(lineBytes, OFS_LFO);
+  raw.set(fxOrder, OFS_FX);
+
+  return {
+    raw,
+    report: {
+      name,
+      mods: slot,
+      wts: usedWtNames,
+      notes,
+      version: String(vitalJson.synth_version || "?"),
+      author: String(vitalJson.author || ""),
+      style: String(vitalJson.preset_style || ""),
+      comments: String(vitalJson.comments || ""),
+    },
+  };
+}
+
+// ==============================================================================
+// Unpack / Inspect / Edit / Retarget 576-byte vk_patch_t
+// ==============================================================================
+export function unpackPatch(raw) {
+  if (!raw || raw.length !== PATCH_SIZE) return null;
+  if (raw[OFS_VERSION] !== VK_PATCH_VERSION) return null;
+  let name = "";
+  for (let i = 0; i < VK_NAME_MAX; i++) {
+    const c = raw[OFS_NAME + i];
+    if (c === 0) break;
+    if (c >= 32 && c <= 126) name += String.fromCharCode(c);
+  }
+  if (!name) return null;
+
+  const p = new Int8Array(P_COUNT);
+  for (let i = 0; i < P_COUNT; i++) p[i] = (raw[OFS_P + i] << 24) >> 24;
+
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const mods = [];
+  for (let i = 0; i < NUM_MOD; i++) {
+    const src = raw[OFS_MOD_SRC + i];
+    const dst = dv.getUint16(OFS_MOD_DST + 2 * i, true);
+    if (src > 0 && dst > 0 && dst <= P_COUNT) {
+      const amt = p[PINDEX[`modulation_${i + 1}_amount`]];
+      const bipolar = p[PINDEX[`modulation_${i + 1}_bipolar`]];
+      const bypass = p[PINDEX[`modulation_${i + 1}_bypass`]];
+      mods.push({ slot: i, src, dst: dst - 1, amount: amt, bipolar: !!bipolar, bypass: !!bypass });
+    }
+  }
+
+  const lfos = [];
+  for (let n = 0; n < NUM_LFO; n++) {
+    const off = OFS_LFO + n * LINE_SIZE;
+    const numPoints = Math.min(LFO_MAX_POINTS, raw[off]);
+    const smooth = !!raw[off + 1];
+    const x = [], y = [], power = [];
+    for (let i = 0; i < numPoints; i++) {
+      x.push(raw[off + 2 + i] / 255);
+      y.push(raw[off + 2 + LFO_MAX_POINTS + i] / 255);
+      const pb = (raw[off + 2 + 2 * LFO_MAX_POINTS + i] << 24) >> 24;
+      power.push(pb / 8);
+    }
+    lfos.push({ numPoints, smooth, x, y, power });
+  }
+
+  const fxOrder = Array.from(raw.subarray(OFS_FX, OFS_FX + FX_N));
+  const usedUwt = [];
+  for (let o = 0; o < NUM_OSC; o++) {
+    if (p[PINDEX[`osc_${o + 1}_on`]]) {
+      const wt = p[PINDEX[`osc_${o + 1}_wavetable`]] & 0x7F;
+      if (wt >= VK_NTABLES && wt < VK_TOTAL_TABLES) usedUwt.push({ osc: o + 1, uwtIdx: wt - VK_NTABLES });
+    }
+  }
+
+  return { name, p, mods, lfos, fxOrder, usedUwt };
+}
+
+export function renamePatchBytes(raw, newName) {
+  const out = raw.slice();
+  const clean = sanitizeName(newName, VK_NAME_MAX, "PATCH");
+  out.fill(0, OFS_NAME, OFS_NAME + VK_NAME_MAX);
+  for (let i = 0; i < Math.min(clean.length, VK_NAME_MAX - 1); i++) out[OFS_NAME + i] = clean.charCodeAt(i);
+  return out;
+}
+
+// Update osc_N_wavetable indices when user wavetables are reordered/moved/deleted
+export function remapPatchUwtRefs(raw, oldToNewMap) {
+  const out = raw.slice();
+  for (let o = 0; o < NUM_OSC; o++) {
+    const idx = OFS_P + PINDEX[`osc_${o + 1}_wavetable`];
+    const wt = out[idx] & 0x7F;
+    if (wt >= VK_NTABLES && wt < VK_TOTAL_TABLES) {
+      const oldU = wt - VK_NTABLES;
+      if (oldU in oldToNewMap) {
+        const nextU = oldToNewMap[oldU];
+        out[idx] = nextU === null || nextU < 0 ? 0 : VK_NTABLES + nextU;
+      }
+    }
+  }
+  return out;
+}
+
+// ==============================================================================
+// Flash area pack/unpack (CRC32 + 12-byte area header, matches platform.c)
+// ==============================================================================
+export function packAreaSectors(magic, payload, numSectors) {
+  const buf = new Uint8Array(numSectors * SECTOR_SIZE);
+  buf.fill(0xFF);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, magic >>> 0, true);
+  dv.setUint32(4, payload.length >>> 0, true);
+  dv.setUint32(8, crc32(payload) >>> 0, true);
+  buf.set(payload, 12);
+  return buf;
+}
+
+export function unpackAreaSectors(areaBytes, expectedMagic, maxPayload) {
+  if (!areaBytes || areaBytes.length < 12) return null;
+  const dv = new DataView(areaBytes.buffer, areaBytes.byteOffset, areaBytes.byteLength);
+  const magic = dv.getUint32(0, true);
+  const len = dv.getUint32(4, true);
+  const storedCrc = dv.getUint32(8, true);
+  if (magic !== (expectedMagic >>> 0)) return null;
+  if (len === 0 || len > maxPayload || 12 + len > areaBytes.length) return null;
+  const payload = areaBytes.subarray(12, 12 + len);
+  if (crc32(payload) !== storedCrc) return null;
+  return payload;
+}
+
+export function packUwtEntry(name, spec) {
+  const out = new Uint8Array(VK_UWT_ENTRY_SIZE);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, UWT_MAGIC >>> 0, true);
+  const nm = sanitizeName(name, VK_UWT_NAME, "USER WT");
+  for (let i = 0; i < Math.min(nm.length, VK_UWT_NAME - 1); i++) out[4 + i] = nm.charCodeAt(i);
+  const specBytes = new Uint8Array(spec.buffer, spec.byteOffset, spec.byteLength);
+  out.set(specBytes, 4 + VK_UWT_NAME);
+  return out;
+}
+
+export function unpackUwtEntry(u8, offset = 0) {
+  if (u8.length < offset + VK_UWT_ENTRY_SIZE) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset + offset, VK_UWT_ENTRY_SIZE);
+  if (dv.getUint32(0, true) !== UWT_MAGIC) return null;
+  let name = "";
+  for (let i = 0; i < VK_UWT_NAME; i++) {
+    const c = u8[offset + 4 + i];
+    if (c === 0) break;
+    if (c >= 32 && c <= 126) name += String.fromCharCode(c);
+  }
+  const specCopy = new Int16Array(VK_NFRAMES * VK_UWT_NHARM * 2);
+  const specSrc = new DataView(u8.buffer, u8.byteOffset + offset + 4 + VK_UWT_NAME, specCopy.byteLength);
+  for (let i = 0; i < specCopy.length; i++) specCopy[i] = specSrc.getInt16(i * 2, true);
+  return { name: name || "USER WT", spec: specCopy };
+}
+
+export function getBoardAddresses(board = "fm1") {
+  return board === "smk37"
+    ? { settingsAt: SMK_SETTINGS_AT, blobsAt: SMK_BLOBS_AT, ownerAt: SMK_OWNER_AT, slotsAt: SMK_SLOTS_AT }
+    : { settingsAt: FM1_SETTINGS_AT, blobsAt: FM1_BLOBS_AT, ownerAt: null, slotsAt: FM1_SLOTS_AT };
+}
+
+/**
+ * Parse a sector map { addr: Uint8Array(4096) } into Vitalik preset slots (56),
+ * user wavetable slots (16), and detected VKPJ project slots (slots 4..7).
+ */
+export function parseFlashSectors(sectors, board = "fm1") {
+  const { blobsAt, slotsAt } = getBoardAddresses(board);
+  const presets = new Array(NUSER).fill(null);
+  const wavetables = new Array(VK_NUWT).fill(null);
+  const projectSlots = {}; // flashSlotIndex (4..7) -> { projects: [name0, name1], rawSectors: [u8, u8, u8, u8] }
+
+  // 1. User preset blobs (8 blobs x 7 patches = 56 slots)
+  for (let b = 0; b < NBLOB; b++) {
+    const sec = sectors[blobsAt + b * SECTOR_SIZE];
+    if (!sec) continue;
+    const payload = unpackAreaSectors(sec, STORE_MAGIC, SECTOR_MAX);
+    if (!payload || payload.length !== BLOB_PAYLOAD_SIZE) continue;
+    for (let i = 0; i < PER_BLOB; i++) {
+      const raw = payload.subarray(i * PATCH_SIZE, (i + 1) * PATCH_SIZE).slice();
+      const info = unpackPatch(raw);
+      if (info) {
+        presets[b * PER_BLOB + i] = { raw, name: info.name, source: "device", notes: [] };
+      }
+    }
+  }
+
+  // 2. Flash slots (8 slots x 16 KiB = 4 sectors each)
+  for (let s = 0; s < NSLOT; s++) {
+    const area = new Uint8Array(SLOT_SECT * SECTOR_SIZE);
+    let hasAny = false;
+    const rawSecs = [];
+    for (let k = 0; k < SLOT_SECT; k++) {
+      const sec = sectors[slotsAt + (s * SLOT_SECT + k) * SECTOR_SIZE];
+      if (sec) {
+        hasAny = true;
+        area.set(sec, k * SECTOR_SIZE);
+        rawSecs.push(sec.slice());
+      } else {
+        area.fill(0xFF, k * SECTOR_SIZE, (k + 1) * SECTOR_SIZE);
+        rawSecs.push(new Uint8Array(SECTOR_SIZE).fill(0xFF));
+      }
+    }
+    if (!hasAny) continue;
+    const payload = unpackAreaSectors(area, SLOT_AREA_MAGIC, SLOT_MAX);
+    if (!payload) continue;
+
+    // Check if this slot holds VKPJ projects (vk_proj.h: 2 entries per slot in slots 4..7)
+    const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const firstMagic = payload.length >= 4 ? dv.getUint32(0, true) : 0;
+    const halfOff = Math.floor(payload.length / 2);
+    const secondMagic = payload.length >= halfOff + 4 ? dv.getUint32(halfOff, true) : 0;
+
+    if (firstMagic === PROJ_MAGIC || secondMagic === PROJ_MAGIC) {
+      const readProjName = (off) => {
+        if (off + 20 > payload.length || dv.getUint32(off, true) !== PROJ_MAGIC) return null;
+        let nm = "";
+        for (let i = 0; i < VK_NAME_MAX; i++) {
+          const c = payload[off + 8 + i];
+          if (c === 0) break;
+          if (c >= 32 && c <= 126) nm += String.fromCharCode(c);
+        }
+        return nm || "PROJECT";
+      };
+      projectSlots[s] = {
+        slotIndex: s,
+        names: [readProjName(0), readProjName(halfOff)],
+        rawSectors: rawSecs,
+      };
+      continue;
+    }
+
+    // Otherwise check VUWT user wavetables (2 entries per slot, 7700 B each)
+    if (payload.length === VK_UWT_SLOT_SIZE) {
+      for (let j = 0; j < VK_UWT_PER_SLOT; j++) {
+        const entry = unpackUwtEntry(payload, j * VK_UWT_ENTRY_SIZE);
+        if (entry) wavetables[s * VK_UWT_PER_SLOT + j] = { ...entry, source: "device" };
+      }
+    }
+  }
+
+  return { presets, wavetables, projectSlots };
+}
+
+/**
+ * Build flash sectors { addr: Uint8Array(4096) } from sparse 56-slot presets & 16-slot wavetables.
+ * opts.includeEmptyBlobs: include erased (0xFF) sectors for empty blobs (when syncing full bank to hardware)
+ * opts.includeEmptyUwtSlots: include erased (0xFF) sectors for empty UWT slots (respecting projectSlots!)
+ * opts.projectSlots: map of protected VKPJ slots that should NOT be overwritten unless forced
+ */
+export function buildFlashSectors(presetSlots, uwtSlots, board = "fm1", opts = {}) {
+  const { blobsAt, slotsAt } = getBoardAddresses(board);
+  const sectors = {};
+  const includeEmptyBlobs = !!opts.includeEmptyBlobs;
+  const includeEmptyUwtSlots = !!opts.includeEmptyUwtSlots;
+  const projectSlots = opts.projectSlots || {};
+  const maxUwtSlotCount = opts.allowSharedProjectSlots ? NSLOT : 4;
+
+  // User preset blobs (8 blobs x 7 patches)
+  for (let b = 0; b < NBLOB; b++) {
+    let any = false;
+    const payload = new Uint8Array(BLOB_PAYLOAD_SIZE);
+    for (let i = 0; i < PER_BLOB; i++) {
+      const p = presetSlots[b * PER_BLOB + i];
+      if (p && p.raw && p.raw.length === PATCH_SIZE) {
+        payload.set(p.raw, i * PATCH_SIZE);
+        any = true;
+      }
+    }
+    if (any) {
+      sectors[blobsAt + b * SECTOR_SIZE] = packAreaSectors(STORE_MAGIC, payload, 1);
+    } else if (includeEmptyBlobs) {
+      sectors[blobsAt + b * SECTOR_SIZE] = new Uint8Array(SECTOR_SIZE).fill(0xFF);
+    }
+  }
+
+  // User wavetable slots (2 entries per 16 KiB slot)
+  for (let s = 0; s < NSLOT; s++) {
+    const e0 = uwtSlots[s * 2] || null;
+    const e1 = uwtSlots[s * 2 + 1] || null;
+    const hasWt = !!(e0 || e1);
+
+    // Protect existing VKPJ projects in slots 4..7 unless user put a wavetable there explicitly
+    if (projectSlots[s] && !hasWt) continue;
+    if (!hasWt && s >= maxUwtSlotCount) continue;
+
+    if (hasWt) {
+      const payload = new Uint8Array(VK_UWT_SLOT_SIZE);
+      if (e0) payload.set(packUwtEntry(e0.name, e0.spec), 0);
+      if (e1) payload.set(packUwtEntry(e1.name, e1.spec), VK_UWT_ENTRY_SIZE);
+      const area = packAreaSectors(SLOT_AREA_MAGIC, payload, SLOT_SECT);
+      for (let k = 0; k < SLOT_SECT; k++) {
+        sectors[slotsAt + (s * SLOT_SECT + k) * SECTOR_SIZE] =
+          area.subarray(k * SECTOR_SIZE, (k + 1) * SECTOR_SIZE).slice();
+      }
+    } else if (includeEmptyUwtSlots) {
+      for (let k = 0; k < SLOT_SECT; k++) {
+        sectors[slotsAt + (s * SLOT_SECT + k) * SECTOR_SIZE] = new Uint8Array(SECTOR_SIZE).fill(0xFF);
+      }
+    }
+  }
+
+  return sectors;
+}
+
+// ---- Lightweight ZIP / .vitalbank extractor (uses native DecompressionStream("deflate-raw"))
+export async function extractZipEntries(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let eocd = -1;
+  for (let i = u8.byteLength - 22; i >= Math.max(0, u8.byteLength - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054B50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("Not a valid ZIP / .vitalbank archive");
+  const total = dv.getUint16(eocd + 10, true);
+  let cd = dv.getUint32(eocd + 16, true);
+  const dec = new TextDecoder();
+  const entries = [];
+  for (let idx = 0; idx < total && cd + 46 <= u8.byteLength; idx++) {
+    if (dv.getUint32(cd, true) !== 0x02014B50) break;
+    const method = dv.getUint16(cd + 10, true);
+    const compSize = dv.getUint32(cd + 20, true);
+    const nameLen = dv.getUint16(cd + 28, true);
+    const extraLen = dv.getUint16(cd + 30, true);
+    const cmtLen = dv.getUint16(cd + 32, true);
+    const localOff = dv.getUint32(cd + 42, true);
+    const name = dec.decode(u8.subarray(cd + 46, cd + 46 + nameLen));
+    cd += 46 + nameLen + extraLen + cmtLen;
+    if (name.endsWith("/")) continue;
+    const low = name.toLowerCase();
+    if (!low.endsWith(".vital") && !low.endsWith(".vitaltable") && !low.endsWith(".wav") &&
+        !low.endsWith(".vkp") && !low.endsWith(".vkwt")) continue;
+    const lNameLen = dv.getUint16(localOff + 26, true);
+    const lExtraLen = dv.getUint16(localOff + 28, true);
+    const start = localOff + 30 + lNameLen + lExtraLen;
+    const comp = u8.subarray(start, start + compSize);
+    let data;
+    if (method === 0) {
+      data = comp.slice();
+    } else if (method === 8 && typeof DecompressionStream !== "undefined") {
+      const ds = new DecompressionStream("deflate-raw");
+      const writer = ds.writable.getWriter();
+      writer.write(comp);
+      writer.close();
+      data = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    } else continue;
+    entries.push({ name, data });
+  }
+  return entries;
+}
+
+export function exportPackJson(presetSlots, uwtSlots, board = "fm1", opts = {}) {
+  const secs = buildFlashSectors(presetSlots, uwtSlots, board, opts);
+  const out = {};
+  for (const addr of Object.keys(secs).map(Number).sort((a, b) => a - b)) {
+    out[`0x${addr.toString(16).toUpperCase().padStart(6, "0")}`] = bytesToB64(secs[addr]);
+  }
+  return JSON.stringify({
+    format: PACK_FORMAT,
+    board,
+    presets: presetSlots.filter(Boolean).length,
+    wavetables: uwtSlots.filter(Boolean).length,
+    sectors: out,
+  }, null, 2);
+}
+
+export function exportFlashBin(presetSlots, uwtSlots, board = "fm1", opts = {}) {
+  const secs = buildFlashSectors(presetSlots, uwtSlots, board, opts);
+  const img = new Uint8Array(0x100000).fill(0xFF);
+  for (const [addrStr, data] of Object.entries(secs)) {
+    const addr = Number(addrStr);
+    if (addr >= 0 && addr + SECTOR_SIZE <= img.length) img.set(data, addr);
+  }
+  return img;
+}
