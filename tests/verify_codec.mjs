@@ -172,6 +172,10 @@ const samplePresets = [
   "E:/Projects/FM1/Vitalik/LD_Release.vital",
   "E:/Projects/FM1/Vitalik/Phatt_Bass.vital",
   "E:/Projects/FM1/Vitalik/DJST_Grand_Piano.vital",   // a recorded sample -> a scanned wavetable
+  "E:/Projects/FM1/Vitalik/Freestyler_Seq.vital",     // > 16 modulations: the levels outrank the baked wheel's
+  "E:/Projects/FM1/Vitalik/DR_Linn_Tom.vital",        // velocity -> modulation amounts; velocity -> sample_level
+  "E:/Projects/FM1/Vitalik/Morning_Keys.vital",       // velocity -> modulation amounts
+  "E:/Projects/FM1/Vitalik/ZORG_KY_Lofi_keys.vital",  // velocity -> modulation amounts
   ...(fs.existsSync(presetDir)
     ? fs.readdirSync(presetDir).filter((f) => f.endsWith(".vital")).sort().map((f) => path.join(presetDir, f))
     : []),
@@ -310,6 +314,7 @@ const makeupPresets = [
   "E:/Projects/FM1/Vitalik/Phatt_Bass.vital",          // held back by its peaks
   "E:/Projects/FM1/Vitalik/DJST_Grand_Piano.vital",    // multiband at a low mix, on a sampled table
   "E:/Projects/FM1/Vitalik/Particle_Arts_Lead.vital",  // past the volume's +6 dB: into the oscillator levels
+  "E:/Projects/FM1/Vitalik/DR_Linn_Tom.vital",         // silent until velocity -> modulation amounts were baked
 ].filter((p) => fs.existsSync(p));
 if (fs.existsSync(path.join(vitalikTools, "vital_import.py")) && makeupPresets.length) {
   for (const fn of makeupPresets) {

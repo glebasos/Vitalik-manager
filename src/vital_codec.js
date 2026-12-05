@@ -986,30 +986,101 @@ function updateFromOlderVersion(s, versionStr) {
   }
 }
 
+// The same as Vitalik/tools/vital_import.py VELOCITY_BAKED, bake_mod_amount_mods, bake_saved_mod_wheel, _target_off
+// and _brings_in_level (byte-for-byte parity in tests/verify_codec.mjs).
+export const VELOCITY_BAKED = 0.8;              // the velocity a velocity -> modulation amount is baked at (~MIDI 100)
+const MOD_AMOUNT_DST = /^modulation_(\d+)_amount$/;
+const savedFloat = (s, key) => (typeof s[key] === "number" && Number.isFinite(s[key]) ? s[key] : null);
+
+// What Vital's modulation idx (0-based) adds to its destination with its source at x, in units of the destination's
+// range (ModulationConnectionProcessor: (source - bipolar / 2) x amount, or the power-morphed form). null when the
+// modulation is off (zero amount or bypassed).
+function modOffset(s, idx, x) {
+  const g = (f, d = 0) => { const v = s[`modulation_${idx + 1}_${f}`]; return typeof v === "number" ? v : d; };
+  const amt = Math.max(-1, Math.min(1, g("amount")));
+  if (Math.abs(amt) < 1e-6 || g("bypass") >= 0.5) return null;
+  const bip = g("bipolar") >= 0.5 ? 1 : 0, power = -g("power");
+  let v;
+  if (Math.abs(power) >= 0.01) {
+    const shift = x * (bip + 1) - bip;
+    v = Math.sign(shift) * powerScale(Math.abs(shift), power) * (1 - bip * 0.5);
+  } else v = x - bip * 0.5;
+  return v * amt;
+}
+
+// Vital lets a modulation set another modulation's amount (destination modulation_N_amount); Vitalik's amounts are
+// not modulatable. Many presets keep a modulation at amount 0 and let the macro or the velocity open it, so without
+// this the modulation is dropped as off and the sound it brings in (often an oscillator's level) is gone. A source
+// with a saved value (a macro, the mod wheel) adds its output at that value to the amount, which is exact; velocity,
+// which is played, is baked at VELOCITY_BAKED. The amount's range is -1..1 (destination scale 2), and the sum is
+// clamped to -1..1 as Vital clamps it. Other sources (envelopes, LFOs) cannot be baked and stay skipped.
+export function bakeModAmountMods(s, notes) {
+  const mods = Array.isArray(s.modulations) ? s.modulations : [];
+  for (let idx = 0; idx < mods.length; idx++) {
+    const m = mods[idx];
+    if (!m || typeof m !== "object") continue;
+    const hit = MOD_AMOUNT_DST.exec(String(m.destination || ""));
+    const src = String(m.source || "");
+    if (!hit) continue;
+    let x, how;
+    if (src === "velocity") { x = VELOCITY_BAKED; how = `velocity baked at ${VELOCITY_BAKED}`; }
+    else if (src.startsWith("macro_control_") || src === "mod_wheel") {
+      x = savedFloat(s, src);
+      if (x === null) continue;
+      how = `${src} saved at ${x.toFixed(2)}`;
+    } else continue;
+    const off = modOffset(s, idx, x);
+    if (off === null) continue;
+    const dst = m.destination;
+    const base = savedFloat(s, dst) || 0;
+    s[dst] = Math.max(-1, Math.min(1, base + off * 2));
+    s[`modulation_${idx + 1}_amount`] = 0;          // done: no longer a modulation of its own
+    const k = Number(hit[1]);
+    const target = k <= mods.length ? mods[k - 1] : {};
+    const what = target && typeof target === "object" ? `${target.source ?? "?"} -> ${target.destination ?? "?"}` : dst;
+    notes.push(`modulation ${what}: amount ${+base.toPrecision(3)} -> ${+s[dst].toPrecision(3)} (${how}; Vitalik cannot modulate it)`);
+  }
+}
+
 // Vital restores the mod wheel saved in a preset; Vitalik's wheel is live MIDI and starts at 0. Each modulation
 // from the wheel adds its output at the saved position to its destination's value (ModulationConnectionProcessor:
 // (source - bipolar / 2) x amount x range, or the power-morphed form), so the preset sounds as saved.
+// (Modulations of a modulation's amount are bakeModAmountMods'.)
 export function bakeSavedModWheel(s, notes) {
   const w = s.mod_wheel;
   if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) return;
   const mods = Array.isArray(s.modulations) ? s.modulations : [];
   for (let idx = 0; idx < mods.length; idx++) {
     const m = mods[idx];
-    if (!m || typeof m !== "object" || m.source !== "mod_wheel" || !(m.destination in PINDEX)) continue;
-    const g = (f, d = 0) => { const v = s[`modulation_${idx + 1}_${f}`]; return typeof v === "number" ? v : d; };
-    const amt = Math.max(-1, Math.min(1, g("amount")));
-    if (Math.abs(amt) < 1e-6 || g("bypass") >= 0.5) continue;
-    const bip = g("bipolar") >= 0.5 ? 1 : 0, power = -g("power");
-    let v;
-    if (Math.abs(power) >= 0.01) {
-      const shift = w * (bip + 1) - bip;
-      v = Math.sign(shift) * powerScale(Math.abs(shift), power) * (1 - bip * 0.5);
-    } else v = w - bip * 0.5;
+    if (!m || typeof m !== "object" || m.source !== "mod_wheel" || !(m.destination in PINDEX)
+        || MOD_AMOUNT_DST.test(m.destination)) continue;
+    const off = modOffset(s, idx, w);
+    if (off === null) continue;
     const dst = m.destination, spec = PARAMS[PINDEX[dst]].spec;
     const base = typeof s[dst] === "number" && Number.isFinite(s[dst]) ? s[dst] : spec.default;
-    s[dst] = Math.max(spec.min, Math.min(spec.max, base + v * amt * (spec.max - spec.min)));
+    s[dst] = Math.max(spec.min, Math.min(spec.max, base + off * (spec.max - spec.min)));
     notes.push(`mod wheel saved at ${w.toFixed(2)}: ${dst} set to ${+s[dst].toPrecision(3)} (the wheel adds on top)`);
   }
+}
+
+// A destination whose block is off in the preset (osc_2_level with osc_2_on 0, reverb_dry_wet with reverb_on 0,
+// sample_level with sample_on 0): a modulation there is not heard.
+function targetOff(s, dst) {
+  const parts = dst.split("_");
+  for (const key of [parts.length > 2 ? `${parts[0]}_${parts[1]}_on` : null, `${parts[0]}_on`]) {
+    if (key && key !== dst && key in s) {
+      const v = savedFloat(s, key);
+      return v !== null && v < 0.5;
+    }
+  }
+  return false;
+}
+
+// A modulation of a sound source's level that is 0 in the preset: the source is heard only through it.
+function bringsInLevel(s, dst) {
+  if (!(dst === "sample_level" || /^osc_\d_level$/.test(dst))) return false;
+  const lv = savedFloat(s, dst);
+  return lv !== null && lv < 1e-3 && !targetOff(s, dst);
 }
 
 // ==============================================================================
@@ -1280,6 +1351,20 @@ function convertSample(s, p, modSrc, modDst, slot, allocUwt, notes, usedWtNames)
   p[PINDEX[pre + "wavetable"]] = VK_NTABLES + allocated;
   p[PINDEX.sample_on] = st("sample_on", 0);
   usedWtNames.push(`O${o + 1}:U${allocated + 1}(${sname || "SAMPLE"})`);
+  // the sample's modulations now reach its oscillator (velocity -> sample_level is often the only way it is heard);
+  // a level amount is scaled as the level is
+  for (let k = 0; k < slot; k++) {
+    const old = modDst[k] ? PARAMS[modDst[k] - 1].id : "";
+    if (!old.startsWith("sample_")) continue;
+    const tail = old.slice("sample_".length), neu = pre + tail;
+    if (!(neu in PINDEX) || !(PARAMS[PINDEX[neu]].spec.flags & FLAG_MOD)) continue;
+    modDst[k] = 1 + PINDEX[neu];
+    if (neu === pre + "level") {
+      const i = PINDEX[`modulation_${k + 1}_amount`], sp = PARAMS[i].spec;
+      p[i] = toStore(sp, Math.max(-1, Math.min(1, fromStore(sp, p[i]) * Math.sqrt(fpk / 0.9))));
+    }
+    notes.push(`modulation ${SOURCES[modSrc[k]]} -> ${old}: now reaches osc ${o + 1}'s ${tail}`);
+  }
   let how;
   if (scan) {
     modSrc[slot] = SOURCES.indexOf(`env_${env}`);
@@ -1307,6 +1392,7 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
 
   const notes = [];
   const usedWtNames = [];
+  bakeModAmountMods(s, notes);                     // first: it can give a wheel modulation its amount
   bakeSavedModWheel(s, notes);
   const p = new Int8Array(P_COUNT);
 
@@ -1374,6 +1460,8 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
   let slot = 0;
   const skipped = Object.create(null);
   const mf = MODULATION_FIELDS.map((f) => f.id);
+  let cands = [];                                  // [Vital index, source, destination, keep rank]
+  const wheelBaked = (num("mod_wheel") || 0) > 0;
 
   for (let idx = 0; idx < mods.length; idx++) {
     const m = mods[idx];
@@ -1388,12 +1476,33 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
     if (srcIdx < 0) why = `source ${srcName}`;
     else if (!(dstName in PINDEX)) why = `destination ${dstName}`;
     else if (!(PARAMS[PINDEX[dstName]].spec.flags & FLAG_MOD)) why = `destination ${dstName} (not modulatable here)`;
-    else if (slot >= NUM_MOD) why = "more than 16";
 
     if (why) {
       skipped[why] = (skipped[why] || 0) + 1;
       continue;
     }
+    // what goes first when there are more than 16: a target that is off (3), a wheel modulation whose saved position
+    // is baked into its destination (2), then the last in Vital's list (1); the one modulation that brings in a
+    // silent source's level goes last of all (0)
+    const rank = targetOff(s, dstName) ? 3
+      : srcName === "mod_wheel" && wheelBaked && !MOD_AMOUNT_DST.test(dstName) ? 2
+        : bringsInLevel(s, dstName) ? 0 : 1;
+    cands.push([idx, srcName, dstName, rank]);
+  }
+  const room = NUM_MOD - ((num("sample_on") || 0) >= 0.5 ? 1 : 0);   // a sample keeps a slot to scan its frames
+  if (cands.length > room) {
+    const order = cands.map((_, c) => c).sort((a, b) => (cands[b][3] - cands[a][3]) || (b - a));
+    const drop = new Set(order.slice(0, cands.length - room));
+    for (const c of [...drop].sort((a, b) => a - b)) {
+      const why = cands[c][3] === 3 ? "more than 16, its target is off"
+        : cands[c][3] === 2 ? "more than 16, a mod wheel one (the saved position is baked in)" : "more than 16";
+      skipped[why] = (skipped[why] || 0) + 1;
+    }
+    cands = cands.filter((_, c) => !drop.has(c));
+  }
+  for (const [idx, srcName, dstName] of cands) {
+    const m = mods[idx];
+    const srcIdx = SOURCES.indexOf(srcName);
     modSrc[slot] = srcIdx;
     modDst[slot] = 1 + PINDEX[dstName];
     for (const f of mf) {
