@@ -28,6 +28,9 @@ import {
   VK_UWT_SLOT_SIZE,
   buildFlashSectors,
   convertVitalPreset,
+  engineAmount,
+  LINE_SIZE,
+  lineGridY,
   crc32,
   framesToUwtSpec,
   packAreaSectors,
@@ -172,7 +175,9 @@ const samplePresets = [
   "E:/Projects/FM1/Vitalik/LD_Release.vital",
   "E:/Projects/FM1/Vitalik/Phatt_Bass.vital",
   "E:/Projects/FM1/Vitalik/DJST_Grand_Piano.vital",   // a recorded sample -> a scanned wavetable
-  "E:/Projects/FM1/Vitalik/Freestyler_Seq.vital",     // > 16 modulations: the levels outrank the baked wheel's
+  "E:/Projects/FM1/Vitalik/Freestyler_Seq.vital",     // > 16 modulations: the levels outrank the baked wheel's;
+                                                      // a 32-step note sequence -> an exact 12-bit grid line
+  "E:/Projects/FM1/Vitalik/Feuer_Frei_Sine.vital",    // a 32-step line (not pitch) -> a grid line, not reduced
   "E:/Projects/FM1/Vitalik/DR_Linn_Tom.vital",        // velocity -> modulation amounts; velocity -> sample_level
   "E:/Projects/FM1/Vitalik/Morning_Keys.vital",       // velocity -> modulation amounts
   "E:/Projects/FM1/Vitalik/ZORG_KY_Lofi_keys.vital",  // velocity -> modulation amounts
@@ -292,7 +297,25 @@ if (ld) {
   assert.equal(ld.u.p[PINDEX["filter_1_cutoff"]], 64, "LD_Release: saved mod wheel should open filter 1");
   assert.ok(ld.report.notes.some((n) => n.startsWith("mod wheel saved at 1.00")), "LD_Release: mod wheel note");
 }
-if (phatt || ld) console.log("[PASS] Line Source tables, keyframe morphing and the saved mod wheel verified");
+const fs1 = realPreset("E:/Projects/FM1/Vitalik/Freestyler_Seq.vital");
+if (fs1) {
+  // LFO 4 is the riff: 32 steps into the oscillators' transpose (amount 0.25 of 96 semitones). Each step must play
+  // Vital's exact note through the engine's integer path (line Q15, x the stored amount, x 96 semitones)
+  const lfo = fs1.u.lfos[3];
+  assert.equal(lfo.steps, 32, "Freestyler_Seq: LFO 4 should be a 32-step grid");
+  const off = OFS_LFO + 3 * LINE_SIZE;
+  const amt = engineAmount(fs1.u.mods.find((m) => m.dst === PINDEX["osc_1_transpose"]).amount);
+  const semis = [5, 20, 8, 5, 20, 8, 5, 20, 8, 6, 20, 8, 6, 20, 13, 10, 24, 12, 10, 24, 12, 10, 24, 12, 8, 22, 15, 8,
+                 22, 15, 8, 22].map((v) => 24 - v);
+  semis.forEach((want, k) => {
+    const o = 32768 - Math.trunc((lineGridY(fs1.raw, off, k) << 15) / 4095);
+    const got = (((o * amt) >> 15) * (96 << 16) / 32768) / 65536;
+    assert.ok(Math.abs(got - want) < 0.01, `Freestyler_Seq: step ${k} plays ${got.toFixed(3)}, want ${want}`);
+  });
+  assert.ok(!fs1.report.notes.some((n) => n.startsWith("lfo 4:")), "Freestyler_Seq: LFO 4 should not be reduced");
+  assert.ok(fs1.report.notes.some((n) => n.startsWith("saved at 163.8 BPM")), "Freestyler_Seq: tempo note");
+}
+if (phatt || ld || fs1) console.log("[PASS] Line Source tables, keyframe morphing, the saved mod wheel and grid lines verified");
 
 // 6. The compressor's make-up (level_probe.js, the WebAssembly probe) against vital_import.py's (tools/vk_level_probe.c)
 {

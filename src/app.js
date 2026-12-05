@@ -1041,7 +1041,7 @@ function renderPresetInspector(pane, idx) {
     </div>
 
     <div class="card">
-      <div class="card-hdr"><h3>LFO Shapes (16 pts, or 24 steps)</h3></div>
+      <div class="card-hdr"><h3>LFO Shapes (16 pts, or up to 48 steps)</h3></div>
       <div class="lfo-grid">
         ${info.lfos.map((l, i) => `
           <div class="lfo-box">

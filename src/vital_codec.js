@@ -903,36 +903,134 @@ export function lineSteps(xs, ys) {
   return steps.length ? steps : null;
 }
 
-export function packLine(lfo, notes, which) {
-  let xs, ys, pw, smooth;
-  if (!lfo || typeof lfo !== "object" || !Array.isArray(lfo.points)) {
-    xs = [0.0, 0.5, 1.0];
-    ys = [1.0, 0.0, 1.0];
-    pw = [0.0, 0.0, 0.0];
-    smooth = false;
-  } else {
-    const npts = Math.trunc(lfo.num_points ?? (lfo.points.length >> 1));
-    xs = []; ys = [];
-    for (let i = 0; i < npts; i++) {
-      xs.push(Number(lfo.points[2 * i] ?? 0));
-      ys.push(Number(lfo.points[2 * i + 1] ?? 0));
-    }
-    pw = (lfo.powers || []).slice(0, npts).map(Number);
-    while (pw.length < xs.length) pw.push(0.0);
-    smooth = !!lfo.smooth;
-    if (xs.length > LFO_MAX_POINTS) {
-      const steps = lineSteps(xs, ys);
-      if (steps && steps.length <= LINE_MAX_STEPS &&
-          new Set(steps.map(([x]) => clampInt(x * 255, 0, 255))).size === steps.length) {
-        const out = new Uint8Array(LINE_SIZE);
-        out[0] = steps.length;
-        out[1] = LINE_STEPS;
-        steps.forEach(([x, y], k) => { out[2 + 2 * k] = clampInt(x * 255, 0, 255); out[3 + 2 * k] = clampInt(y * 255, 0, 255); });
-        return out;
+// a line of equal steps (step k from k / n to (k + 1) / n): only their y, 12 bits each for up to 32 steps (two steps in
+// three bytes: low byte of the first, high nibbles, then the second's high byte), else a byte each for up to 48
+export const LINE_GRID = 4;
+export const LINE_MAX_GRID = 3 * LFO_MAX_POINTS;      // 48
+export const LINE_MAX_GRID12 = 2 * LFO_MAX_POINTS;    // 32
+
+// a step line whose steps all start on a k / n (n <= LINE_MAX_GRID, the smallest such) -> the y of its n equal steps;
+// else null
+export function lineGrid(xs, ys) {
+  const steps = lineSteps(xs, ys);
+  if (!steps || Math.abs(steps[0][0]) > 1e-6) return null;
+  for (let n = 1; n <= LINE_MAX_GRID; n++) {
+    if (steps.every(([x]) => Math.abs(x * n - pyRound(x * n)) < 1e-4)) {
+      const cells = [];
+      let j = 0;
+      for (let k = 0; k < n; k++) {
+        while (j + 1 < steps.length && pyRound(steps[j + 1][0] * n) <= k) j++;
+        cells.push(steps[j][1]);
       }
-      notes.push(`${which}: ${xs.length} points reduced to ${LFO_MAX_POINTS}`);
-      [xs, ys, pw] = reduceLine(xs, ys, pw, LFO_MAX_POINTS);
+      return cells;
     }
+  }
+  return null;
+}
+
+// n equal steps -> a LINE_GRID line; each step's output (Vital plays 1 - y) times scale, about 0.5 when bipolar
+export function packGrid(cells, scale = 1.0, bipolar = false) {
+  const n = cells.length;
+  const c = bipolar ? 0.5 : 0.0;
+  const ys = cells.map((y) => 1.0 - (c + (1.0 - y - c) * scale));
+  const out = new Uint8Array(LINE_SIZE);
+  out[0] = n;
+  out[1] = LINE_GRID;
+  if (n <= LINE_MAX_GRID12) {
+    const q = ys.map((y) => clampInt(y * 4095, 0, 4095));
+    if (n & 1) q.push(0);
+    for (let j = 0; 2 * j < q.length; j++) {
+      const a = q[2 * j], b = q[2 * j + 1];
+      out[2 + 3 * j] = a & 255;
+      out[3 + 3 * j] = (a >> 8) | ((b & 15) << 4);
+      out[4 + 3 * j] = b >> 4;
+    }
+  } else {
+    ys.forEach((y, k) => { out[2 + k] = clampInt(y * 255, 0, 255); });
+  }
+  return out;
+}
+
+// step k's y in a LINE_GRID line (raw = the line's 50 bytes), 0..4095
+export function lineGridY(raw, off, k) {
+  const n = raw[off];
+  if (n > LINE_MAX_GRID12) return Math.trunc(raw[off + 2 + k] * 4095 / 255);
+  const b = off + 2 + 3 * (k >> 1);
+  return (k & 1) ? (raw[b + 1] >> 4) | (raw[b + 2] << 4) : raw[b] | ((raw[b + 1] & 15) << 8);
+}
+
+// a LineGenerator's JSON -> [xs, ys, powers, smooth] (none: LineGenerator::initTriangle)
+export function linePoints(lfo) {
+  if (!lfo || typeof lfo !== "object" || !Array.isArray(lfo.points)) {
+    return [[0.0, 0.5, 1.0], [1.0, 0.0, 1.0], [0.0, 0.0, 0.0], false];
+  }
+  const npts = Math.trunc(lfo.num_points ?? (lfo.points.length >> 1));
+  const xs = [], ys = [];
+  for (let i = 0; i < npts; i++) {
+    xs.push(Number(lfo.points[2 * i] ?? 0));
+    ys.push(Number(lfo.points[2 * i + 1] ?? 0));
+  }
+  const pw = (lfo.powers || []).slice(0, npts).map(Number);
+  while (pw.length < xs.length) pw.push(0.0);
+  return [xs, ys, pw, !!lfo.smooth];
+}
+
+const PITCH_DST = /^(osc_\d_|sample_|voice_)(transpose|tune)$/;
+
+// a stored modulation amount step -> the amount the engine applies, Q15 (vk_param_raw, then >> 1)
+export function engineAmount(v) {
+  const spec = PARAMS[PINDEX["modulation_1_amount"]].spec;
+  const [vmin, vmax] = spec.store;
+  const step = pyRound((spec.max - spec.min) / (vmax - vmin) * 65536.0);
+  const raw = pyRound(spec.min * 65536.0) + step * (v - vmin);
+  return Math.max(-65536, Math.min(65536, raw)) >> 1;
+}
+
+// LFO n as a step sequence of notes: its line has equal steps (cells) and modulates a transpose or tune. Then it is
+// kept as a 12-bit grid, and if every modulation from it has the same amount, polarity and no power, each amount is
+// stored one step further from zero and the line made smaller by as much, so the steps play Vital's exact pitches.
+// -> [the line's scale, bipolar], or null for any other LFO
+export function pitchLine(n, p, modSrc, modDst, modAmt, cells) {
+  if (cells === null || cells.length > LINE_MAX_GRID12) return null;
+  const src = SOURCES.indexOf(`lfo_${n + 1}`);
+  const slots = [];
+  for (let k = 0; k < NUM_MOD; k++) if (modSrc[k] === src && modDst[k]) slots.push(k);
+  if (!slots.some((k) => PITCH_DST.test(PARAMS[modDst[k] - 1].id))) return null;
+  const amts = new Set(slots.map((k) => modAmt[k]));
+  const bip = new Set(slots.map((k) => p[PINDEX[`modulation_${k + 1}_bipolar`]]));
+  const pwSpec = PARAMS[PINDEX["modulation_1_power"]].spec;
+  if (amts.size !== 1 || amts.has(null) || bip.size !== 1 ||
+      slots.some((k) => p[PINDEX[`modulation_${k + 1}_power`]] !== toStore(pwSpec, 0.0))) return [1.0, false];
+  const a = [...amts][0];
+  const spec = PARAMS[PINDEX["modulation_1_amount"]].spec;
+  let v = toStore(spec, a);
+  const want = Math.abs(a) * 32768.0;
+  const nv = v + (a > 0 ? 1 : -1);
+  if (Math.abs(engineAmount(v)) < want && spec.store[0] <= nv && nv <= spec.store[1]) v = nv;
+  const got = Math.abs(engineAmount(v));
+  if (!got) return [1.0, false];
+  for (const k of slots) p[PINDEX[`modulation_${k + 1}_amount`]] = v;
+  return [Math.min(1.0, want / got), [...bip][0] !== 0];
+}
+
+// a LineGenerator's JSON -> a line (50 bytes); pitch: the line plays notes (pitchLine), kept as a grid of 12-bit steps
+export function packLine(lfo, notes, which, pitch = null) {
+  let [xs, ys, pw, smooth] = linePoints(lfo);
+  if (pitch !== null) return packGrid(lineGrid(xs, ys), ...pitch);
+  if (xs.length > LFO_MAX_POINTS) {
+    const steps = lineSteps(xs, ys);
+    if (steps && steps.length <= LINE_MAX_STEPS &&
+        new Set(steps.map(([x]) => clampInt(x * 255, 0, 255))).size === steps.length) {
+      const out = new Uint8Array(LINE_SIZE);
+      out[0] = steps.length;
+      out[1] = LINE_STEPS;
+      steps.forEach(([x, y], k) => { out[2 + 2 * k] = clampInt(x * 255, 0, 255); out[3 + 2 * k] = clampInt(y * 255, 0, 255); });
+      return out;
+    }
+    const cells = lineGrid(xs, ys);
+    if (cells !== null) return packGrid(cells);
+    notes.push(`${which}: ${xs.length} points reduced to ${LFO_MAX_POINTS}`);
+    [xs, ys, pw] = reduceLine(xs, ys, pw, LFO_MAX_POINTS);
   }
   const n = xs.length;
   const out = new Uint8Array(LINE_SIZE);
@@ -1456,6 +1554,7 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
   // 3. Modulations compacted into 16 slots
   const modSrc = new Uint8Array(NUM_MOD);
   const modDst = new Uint16Array(NUM_MOD);
+  const modAmt = new Array(NUM_MOD).fill(null);   // each slot's amount as Vital has it
   const mods = Array.isArray(s.modulations) ? s.modulations : [];
   let slot = 0;
   const skipped = Object.create(null);
@@ -1503,6 +1602,7 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
   for (const [idx, srcName, dstName] of cands) {
     const m = mods[idx];
     const srcIdx = SOURCES.indexOf(srcName);
+    modAmt[slot] = num(`modulation_${idx + 1}_amount`);
     modSrc[slot] = srcIdx;
     modDst[slot] = 1 + PINDEX[dstName];
     for (const f of mf) {
@@ -1544,7 +1644,29 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
   const lfos = Array.isArray(s.lfos) ? s.lfos : [];
   const lineBytes = new Uint8Array(NUM_LFO * LINE_SIZE);
   for (let n = 0; n < NUM_LFO; n++) {
-    lineBytes.set(packLine(n < lfos.length ? lfos[n] : null, notes, `lfo ${n + 1}`), n * LINE_SIZE);
+    const lfo = n < lfos.length ? lfos[n] : null;
+    const [xs, ys] = linePoints(lfo);
+    lineBytes.set(packLine(lfo, notes, `lfo ${n + 1}`, pitchLine(n, p, modSrc, modDst, modAmt, lineGrid(xs, ys))),
+                  n * LINE_SIZE);
+  }
+  const bpm = (num("beats_per_minute") || 2.0) * 60.0;
+  const synced = [];
+  for (let n = 0; n < NUM_LFO; n++) {
+    const sy = num(`lfo_${n + 1}_sync`) || 0;
+    if (modSrc.includes(SOURCES.indexOf(`lfo_${n + 1}`)) && sy >= 1 && sy <= 3) synced.push(`lfo ${n + 1}`);
+  }
+  for (let n = 0; n < 4; n++) {
+    const sy = num(`random_${n + 1}_sync`) || 0;
+    if (SOURCES.includes(`random_${n + 1}`) && modSrc.includes(SOURCES.indexOf(`random_${n + 1}`)) && sy >= 1 && sy <= 3) {
+      synced.push(`random ${n + 1}`);
+    }
+  }
+  for (const fx of ["chorus", "flanger", "delay"]) {
+    const sy = num(`${fx}_sync`) || 0;
+    if ((num(`${fx}_on`) || 0) >= 0.5 && sy >= 1 && sy <= 3) synced.push(fx);
+  }
+  if (synced.length && Math.abs(bpm - 120.0) >= 0.5) {
+    notes.push(`saved at ${bpm.toFixed(1)} BPM in Vital: set Vitalik's tempo to match (tempo-synced: ${synced.join(", ")})`);
   }
 
   // 5. Effect chain order
@@ -1719,6 +1841,17 @@ export function unpackPatch(raw) {
   for (let n = 0; n < NUM_LFO; n++) {
     const off = OFS_LFO + n * LINE_SIZE;
     const x = [], y = [], power = [];
+    if (raw[off + 1] & LINE_GRID) {              // equal steps -> points: each step flat, jumps between
+      const steps = Math.min(LINE_MAX_GRID, raw[off]);
+      for (let k = 0; k < steps; k++) {
+        const yk = lineGridY(raw, off, k) / 4095;
+        x.push(k / steps, (k + 1) / steps);
+        y.push(yk, yk);
+        power.push(0, 0);
+      }
+      lfos.push({ numPoints: x.length, smooth: false, steps, x, y, power });
+      continue;
+    }
     if (raw[off + 1] & LINE_STEPS) {             // steps -> points: each step flat to the next, jumps between
       const steps = Math.min(LINE_MAX_STEPS, raw[off]);
       for (let k = 0; k < steps; k++) {
