@@ -8,6 +8,7 @@ import {
   FLAG_MOD,
   LFO_MAX_POINTS,
   MODULATION_FIELDS,
+  NUM_ENV,
   NUM_LFO,
   NUM_MOD,
   NUM_OSC,
@@ -16,6 +17,7 @@ import {
   P_COUNT,
   SOURCES,
   VITAL_EFFECTS,
+  fromStore,
   pyRound,
   toStore,
 } from "./param_spec.js";
@@ -884,6 +886,23 @@ function reduceLine(xsIn, ysIn, pwIn, maxPts) {
   return [xs, ys, pw];
 }
 
+// LFO line flags (byte 1 of a line): Vital's smooth, and a line of flat steps and jumps only (a gate, a step
+// sequence), kept as up to LINE_MAX_STEPS (x, y) byte pairs in the 48 point bytes, num_points = the step count
+export const LINE_SMOOTH = 1, LINE_STEPS = 2;
+export const LINE_MAX_STEPS = (3 * LFO_MAX_POINTS) >> 1;   // 24
+
+// a line made only of flat segments and vertical jumps -> its steps [x, y], each held to the next; else null
+export function lineSteps(xs, ys) {
+  const steps = [];
+  for (let i = 0; i + 1 < xs.length; i++) {
+    const dx = xs[i + 1] - xs[i], dy = ys[i + 1] - ys[i];
+    if (Math.abs(dx) < 1e-6) continue;          // a jump
+    if (Math.abs(dy) > 1e-6) return null;       // a slope: not a step line
+    if (!steps.length || Math.abs(steps[steps.length - 1][1] - ys[i]) > 1e-6) steps.push([xs[i], ys[i]]);
+  }
+  return steps.length ? steps : null;
+}
+
 export function packLine(lfo, notes, which) {
   let xs, ys, pw, smooth;
   if (!lfo || typeof lfo !== "object" || !Array.isArray(lfo.points)) {
@@ -902,6 +921,15 @@ export function packLine(lfo, notes, which) {
     while (pw.length < xs.length) pw.push(0.0);
     smooth = !!lfo.smooth;
     if (xs.length > LFO_MAX_POINTS) {
+      const steps = lineSteps(xs, ys);
+      if (steps && steps.length <= LINE_MAX_STEPS &&
+          new Set(steps.map(([x]) => clampInt(x * 255, 0, 255))).size === steps.length) {
+        const out = new Uint8Array(LINE_SIZE);
+        out[0] = steps.length;
+        out[1] = LINE_STEPS;
+        steps.forEach(([x, y], k) => { out[2 + 2 * k] = clampInt(x * 255, 0, 255); out[3 + 2 * k] = clampInt(y * 255, 0, 255); });
+        return out;
+      }
       notes.push(`${which}: ${xs.length} points reduced to ${LFO_MAX_POINTS}`);
       [xs, ys, pw] = reduceLine(xs, ys, pw, LFO_MAX_POINTS);
     }
@@ -984,6 +1012,292 @@ export function bakeSavedModWheel(s, notes) {
   }
 }
 
+// ==============================================================================
+// Vital's SAMPLE source -> a wavetable an envelope scans (Vitalik has no room for recorded samples).
+// The same as Vitalik/tools/vital_import.py convert_sample (byte-for-byte parity in tests/verify_codec.mjs).
+// ==============================================================================
+const SAMPLE_ROOT_HZ = 440 * 2 ** ((60 - 69) / 12);   // Vital plays a keytracked sample as recorded at MIDI 60
+const SAMPLE_SCAN_POWER = -5.0;                        // the scan envelope's decay power: frames packed into the attack
+const SAMPLE_MIN_CLARITY = 0.6;                        // below this the sample is noise-like: it stays white noise
+
+const pyMedian = (a) => {
+  const s = [...a].sort((x, y) => x - y), n = s.length;
+  return n & 1 ? s[n >> 1] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
+};
+
+// Sample::jsonToState: 'samples' (and 'samples_stereo') are base64 int16 PCM -> mono float, its rate
+export function decodeVitalSample(sm) {
+  if (!sm || typeof sm !== "object" || typeof sm.samples !== "string") return null;
+  const pcm = (b64) => {
+    const u8 = b64ToBytes(b64);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const out = new Float64Array(u8.byteLength >> 1);
+    for (let i = 0; i < out.length; i++) out[i] = dv.getInt16(2 * i, true) / 32768;
+    return out;
+  };
+  let x;
+  try {
+    x = pcm(sm.samples);
+    if (typeof sm.samples_stereo === "string") {
+      const r = pcm(sm.samples_stereo), n = Math.min(x.length, r.length);
+      const m = new Float64Array(n);
+      for (let i = 0; i < n; i++) m[i] = 0.5 * (x[i] + r[i]);
+      x = m;
+    }
+  } catch {
+    return null;
+  }
+  const n = Math.trunc(Number(sm.length)) || x.length;
+  x = x.subarray(0, Math.max(0, Math.min(n, x.length)));
+  const sr = Math.trunc(Number(sm.sample_rate)) || 44100;
+  return x.length >= 256 && sr > 0 ? { x, sr } : null;
+}
+
+function rmsEnv(x, sr, hopS = 0.01) {
+  const hop = Math.max(1, Math.min(x.length, Math.trunc(sr * hopS)));
+  const nb = Math.max(1, Math.floor(x.length / hop));
+  const env = new Float64Array(nb);
+  for (let b = 0; b < nb; b++) {
+    let acc = 0;
+    for (let i = b * hop; i < (b + 1) * hop && i < x.length; i++) acc += x[i] * x[i];
+    env[b] = Math.sqrt(acc / hop + 1e-20);
+  }
+  return { env, hop };
+}
+
+const argMax = (a) => { let k = 0; for (let i = 1; i < a.length; i++) if (a[i] > a[k]) k = i; return k; };
+
+// (fundamental Hz, clarity 0..1): YIN's cumulative mean normalized difference over a few windows after the attack
+export function detectSamplePitch(x, sr) {
+  const { env, hop } = rmsEnv(x, sr);
+  const peak = argMax(env) * hop;
+  const win = Math.min(Math.floor(x.length / 2), Math.trunc(sr * 0.1));
+  const tmax = Math.min(win - 2, Math.trunc(sr / 30));
+  const tmin = Math.max(2, Math.trunc(sr / 4000));
+  if (win < 64 || tmax <= tmin + 2) return [0, 0];
+  const found = [];
+  for (const dly of [0.03, 0.08, 0.15, 0.25, 0.4]) {
+    const st = peak + Math.trunc(sr * dly);
+    if (st + win + tmax >= x.length) continue;
+    const seg = x.subarray(st, st + win + tmax);
+    let e = 0;
+    for (let i = 0; i < seg.length; i++) e += seg[i] * seg[i];
+    if (Math.sqrt(e / seg.length) < 1e-4) continue;
+    const nfft = 1 << Math.ceil(Math.log2(seg.length + win));
+    const aRe = new Float64Array(nfft), aIm = new Float64Array(nfft), bRe = new Float64Array(nfft), bIm = new Float64Array(nfft);
+    aRe.set(seg); bRe.set(seg.subarray(0, win));
+    fft(aRe, aIm, false); fft(bRe, bIm, false);
+    for (let k = 0; k < nfft; k++) {           // A conj(B)
+      const r = aRe[k] * bRe[k] + aIm[k] * bIm[k], i = aIm[k] * bRe[k] - aRe[k] * bIm[k];
+      aRe[k] = r; aIm[k] = i;
+    }
+    fft(aRe, aIm, true);
+    const cs = new Float64Array(seg.length + 1);
+    for (let i = 0; i < seg.length; i++) cs[i + 1] = cs[i] + seg[i] * seg[i];
+    const cmnd = new Float64Array(tmax + 1).fill(1);
+    let acc = 0;
+    for (let t = 1; t <= tmax; t++) {
+      const d = cs[win] + (cs[t + win] - cs[t]) - 2 * aRe[t];
+      acc += d;
+      cmnd[t] = (d * t) / Math.max(acc, 1e-20);
+    }
+    let tau = -1;
+    for (let t = tmin; t < tmax; t++) {
+      if (cmnd[t] < 0.15) {                     // the first dip below the threshold, then its bottom
+        while (t + 1 < tmax && cmnd[t + 1] < cmnd[t]) t++;
+        tau = t;
+        break;
+      }
+    }
+    if (tau < 0) { tau = tmin; for (let t = tmin; t < tmax; t++) if (cmnd[t] < cmnd[tau]) tau = t; }
+    let frac = 0;
+    if (tau >= 1 && tau < tmax) {               // parabolic interpolation
+      const a = cmnd[tau - 1], b = cmnd[tau], c = cmnd[tau + 1], den = a - 2 * b + c;
+      frac = Math.abs(den) > 1e-12 ? (0.5 * (a - c)) / den : 0;
+    }
+    found.push([sr / (tau + Math.max(-0.5, Math.min(0.5, frac))), Math.max(0, 1 - cmnd[tau])]);
+  }
+  if (!found.length) return [0, 0];
+  const good = found.filter(([, c]) => c >= SAMPLE_MIN_CLARITY).map(([f]) => f);
+  const clarity = pyMedian(found.map(([, c]) => c));
+  return [good.length ? pyMedian(good) : pyMedian(found.map(([f]) => f)), clarity];
+}
+
+// seconds from the start until the sample falls 50 dB below its peak (or ends)
+export function sampleScanLength(x, sr) {
+  const { env, hop } = rmsEnv(x, sr);
+  const pk = argMax(env), floor = env[pk] * 10 ** (-50 / 20);
+  let end = env.length;
+  for (let b = pk; b < env.length; b++) if (env[b] < floor) { end = b; break; }
+  return Math.max(hop, end * hop) / sr;
+}
+
+// One cycle of the sample at each time (seconds): the harmonics' magnitudes over a few periods (Hann window, bin
+// P k for harmonic k), each harmonic's phase from one reference frame so the frames morph without partials cancelling
+export function sampleToFrames(x, sr, f0, times) {
+  const period = sr / f0;
+  let nper = 4;                                 // at least 4 periods and 40 ms, a power of 2
+  while (nper < 0.04 * f0) nper *= 2;
+  const nh = Math.min(VK_UWT_NHARM, WT_N / 2 - 1);
+  const span = nper * period, N = nper * WT_N;
+  const mags = [], phs = [];
+  const re = new Float64Array(N), im = new Float64Array(N);
+  for (const t of times) {
+    const st = Math.min(Math.max(0, t * sr), Math.max(0, x.length - 1 - span));
+    for (let i = 0; i < N; i++) {
+      const pos = st + i * (span / N);
+      const i0 = Math.floor(pos);
+      const v = i0 + 1 < x.length ? x[i0] + (x[i0 + 1] - x[i0]) * (pos - i0) : i0 === x.length - 1 && pos === i0 ? x[i0] : 0;
+      re[i] = v * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N));
+      im[i] = 0;
+    }
+    fft(re, im, false);
+    const m = new Float64Array(nh), ph = new Float64Array(nh), g = 4 / N;
+    for (let k = 1; k <= nh; k++) {
+      const a = re[nper * k] * g, b = im[nper * k] * g;
+      m[k - 1] = Math.hypot(a, b);
+      ph[k - 1] = Math.atan2(b, a);
+    }
+    mags.push(m); phs.push(ph);
+  }
+  let ref = 0, best = -1;
+  mags.forEach((m, i) => { const sum = m.reduce((u, v) => u + v, 0); if (sum > best) { best = sum; ref = i; } });
+  const ph = phs[ref].map((v, k) => v - (k + 1) * phs[ref][0]);   // the fundamental at phase 0
+  return mags.map((m) => {
+    const fr = new Float64Array(WT_N), fi = new Float64Array(WT_N);
+    for (let k = 1; k <= nh; k++) {
+      const a = m[k - 1] * (WT_N / 2) * Math.cos(ph[k - 1]), b = m[k - 1] * (WT_N / 2) * Math.sin(ph[k - 1]);
+      fr[k] = a; fi[k] = b; fr[WT_N - k] = a; fi[WT_N - k] = -b;
+    }
+    fft(fr, fi, true);
+    return fr;
+  });
+}
+
+// Vital's SAMPLE source plays a recording; Vitalik's plays white noise and has no room for recordings (1 MiB of
+// flash). A pitched sample becomes 16 cycles of it, from the attack to where it has died away, as a user wavetable on
+// an oscillator that is off, at the sample's pitch, level, pan and destination; a free envelope scans the frames at
+// the times they were taken (decay with SAMPLE_SCAN_POWER, sustain 0). Returns the modulation slots used.
+function convertSample(s, p, modSrc, modDst, slot, allocUwt, notes, usedWtNames) {
+  const sm = s.sample && typeof s.sample === "object" ? s.sample : {};
+  const sname = String(sm.name || "");
+  const label = sname || "?";
+  if (sname.toLowerCase().includes("noise")) return slot;
+  const st = (full, v) => toStore(PARAMS[PINDEX[full]].spec, v);
+  const back = (full) => fromStore(PARAMS[PINDEX[full]].spec, p[PINDEX[full]]);
+  const num = (k, d) => (typeof s[k] === "number" && Number.isFinite(s[k]) ? s[k] : d);
+  const dec = decodeVitalSample(sm);
+  if (!dec) { notes.push(`sample '${label}' has no audio: plays as white noise`); return slot; }
+  const { x, sr } = dec;
+  const [f0, clarity] = detectSamplePitch(x, sr);
+  if (clarity < SAMPLE_MIN_CLARITY || !(f0 >= 20 && f0 <= 5000)) {
+    notes.push(`sample '${label}' has no clear pitch: plays as white noise`);
+    return slot;
+  }
+  const targetsOsc = (k, o) => PARAMS[modDst[k] - 1].id.startsWith(`osc_${o + 1}_`);
+  const oscOff = (o) => !p[PINDEX[`osc_${o + 1}_on`]];
+  const dropSlot = (k, n) => {
+    for (let j = k; j < n - 1; j++) {
+      modSrc[j] = modSrc[j + 1]; modDst[j] = modDst[j + 1];
+      for (const f of MODULATION_FIELDS) p[PINDEX[`modulation_${j + 1}_${f.id}`]] = p[PINDEX[`modulation_${j + 2}_${f.id}`]];
+    }
+    modSrc[n - 1] = 0; modDst[n - 1] = 0;
+    for (const f of MODULATION_FIELDS) p[PINDEX[`modulation_${n}_${f.id}`]] = toStore(PARAMS[PINDEX[`modulation_${n}_${f.id}`]].spec, PARAMS[PINDEX[`modulation_${n}_${f.id}`]].spec.default);
+    return n - 1;
+  };
+
+  // an oscillator that is off, preferably one no modulation reaches
+  const free = [];
+  for (let o = 0; o < NUM_OSC; o++) if (oscOff(o)) free.push(o);
+  if (!free.length) {
+    notes.push(`sample '${label}': all 3 oscillators are in use, the sample is dropped`);
+    p[PINDEX.sample_on] = st("sample_on", 0);
+    return slot;
+  }
+  const reach = (o) => { let c = 0; for (let k = 0; k < slot; k++) if (targetsOsc(k, o)) c++; return c; };
+  let o = free[0];
+  for (const q of free) if (reach(q) < reach(o)) o = q;
+  const pre = `osc_${o + 1}_`;
+  for (let k = slot - 1; k >= 0; k--) if (targetsOsc(k, o)) slot = dropSlot(k, slot);
+
+  // an envelope no live modulation uses (ENV 1 is the amp's): those only reaching other off oscillators are dropped
+  const envUses = (e) => {
+    const src = SOURCES.indexOf(`env_${e}`);
+    let live = 0, all = 0;
+    for (let k = 0; k < slot; k++) {
+      if (modSrc[k] !== src) continue;
+      all++;
+      let dead = false;
+      for (let q = 0; q < NUM_OSC; q++) if (targetsOsc(k, q) && oscOff(q) && q !== o) dead = true;
+      if (!dead) live++;
+    }
+    return [live, all];
+  };
+  let env = null;
+  for (let e = 2; e <= NUM_ENV; e++) if (envUses(e)[0] === 0 && (env === null || envUses(e)[1] < envUses(env)[1])) env = e;
+  if (env !== null) {
+    const src = SOURCES.indexOf(`env_${env}`);
+    for (let k = slot - 1; k >= 0; k--) if (modSrc[k] === src) slot = dropSlot(k, slot);
+  }
+  const scan = env !== null && slot < NUM_MOD;
+
+  let times, d = 0;
+  if (scan) {
+    const ep = `env_${env}_`;
+    const length = Math.min(Math.max(sampleScanLength(x, sr), 0.05), PARAMS[PINDEX[ep + "decay"]].spec.max ** 4);
+    for (const [f, v] of [["delay", 0], ["attack", 0], ["hold", 0], ["sustain", 0], ["attack_power", 0],
+      ["decay", length ** 0.25], ["decay_power", SAMPLE_SCAN_POWER]]) p[PINDEX[ep + f]] = st(ep + f, v);
+    for (const f of ["release", "release_power"]) p[PINDEX[ep + f]] = p[PINDEX["env_1_" + f]];   // ends with the amp's release
+    d = back(ep + "decay") ** 4;
+    const pw = back(ep + "decay_power");
+    times = [];
+    for (let k = 0; k < VK_NFRAMES; k++) {
+      const y = k / (VK_NFRAMES - 1);
+      times.push(Math.abs(pw) < 0.01 ? d * y : (d * Math.log1p(y * Math.expm1(pw))) / pw);
+    }
+  } else {
+    times = new Array(VK_NFRAMES).fill(0.05);
+  }
+  const frames = sampleToFrames(x, sr, f0, times);
+  const allocated = allocUwt ? allocUwt(sname || "SAMPLE", framesToUwtSpec(frames)) : null;
+  if (allocated === null || allocated === undefined) {
+    notes.push(`sample '${label}': the 16 user tables are full, the sample is dropped`);
+    p[PINDEX.sample_on] = st("sample_on", 0);
+    return slot;
+  }
+
+  // the oscillator: Vital's defaults, then the sample's settings
+  for (let i = 0; i < P_COUNT; i++) if (PARAMS[i].id.startsWith(pre)) p[i] = toStore(PARAMS[i].spec, PARAMS[i].spec.default);
+  let fpk = 0;
+  for (const fr of frames) for (let i = 0; i < fr.length; i++) fpk = Math.max(fpk, Math.abs(fr[i]));
+  const level = num("sample_level", PARAMS[PINDEX.sample_level].spec.default);
+  const semis = 12 * Math.log2(f0 / SAMPLE_ROOT_HZ) + (num("sample_transpose", 0) || 0) + (num("sample_tune", 0) || 0);
+  const tr = Math.max(-48, Math.min(48, pyRound(semis)));
+  for (const [f, v] of [["on", 1], ["level", level * Math.sqrt(fpk / 0.9)], ["unison_voices", 1], ["random_phase", 0],
+    ["transpose", tr], ["tune", semis - tr], ["pan", num("sample_pan", 0) || 0],
+    ["destination", "sample_destination" in s ? (num("sample_destination", 0) || 0) : 3],
+    ["wave_frame", scan ? PARAMS[PINDEX[pre + "wave_frame"]].spec.max : 0]]) p[PINDEX[pre + f]] = st(pre + f, v);
+  p[PINDEX[pre + "wavetable"]] = VK_NTABLES + allocated;
+  p[PINDEX.sample_on] = st("sample_on", 0);
+  usedWtNames.push(`O${o + 1}:U${allocated + 1}(${sname || "SAMPLE"})`);
+  let how;
+  if (scan) {
+    modSrc[slot] = SOURCES.indexOf(`env_${env}`);
+    modDst[slot] = 1 + PINDEX[pre + "wave_frame"];
+    for (const f of MODULATION_FIELDS) {
+      const sp = PARAMS[PINDEX[`modulation_${slot + 1}_${f.id}`]].spec;
+      p[PINDEX[`modulation_${slot + 1}_${f.id}`]] = toStore(sp, f.id === "amount" ? -1 : 0);
+    }
+    slot++;
+    how = `ENV ${env} scans it over ${d.toFixed(1)} s`;
+  } else {
+    how = "one cycle (no free envelope or modulation slot to scan it)";
+  }
+  notes.push(`sample '${label}' (${f0.toFixed(1)} Hz) became a wavetable on osc ${o + 1}: ${how}`);
+  if (num("sample_keytrack", 1) < 0.5) notes.push(`sample '${label}': not keytracked in Vital; the oscillator follows the keys`);
+  return slot;
+}
+
 export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {}) {
   const preferBuiltin = !!opts.preferBuiltin;
   const s = { ...(vitalJson.settings || {}) };
@@ -1053,14 +1367,6 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
     }
   }
 
-  if ((num("sample_on") || 0) >= 0.5) {
-    const sm = s.sample || {};
-    const sname = typeof sm === "object" && sm ? String(sm.name || "") : "";
-    if (!sname.toLowerCase().includes("noise")) {
-      notes.push(`sample '${sname || "?"}' plays as white noise`);
-    }
-  }
-
   // 3. Modulations compacted into 16 slots
   const modSrc = new Uint8Array(NUM_MOD);
   const modDst = new Uint16Array(NUM_MOD);
@@ -1118,6 +1424,11 @@ export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {})
   }
   for (const why of Object.keys(skipped).sort()) {
     notes.push(`${skipped[why]} modulation(s) skipped: ${why}`);
+  }
+
+  // 3b. The SAMPLE source: a recorded sample becomes a wavetable on a free oscillator, scanned by a free envelope
+  if ((num("sample_on") || 0) >= 0.5) {
+    slot = convertSample(s, p, modSrc, modDst, slot, allocUwt, notes, usedWtNames);
   }
 
   // 4. LFO shapes
@@ -1200,9 +1511,20 @@ export function unpackPatch(raw) {
   const lfos = [];
   for (let n = 0; n < NUM_LFO; n++) {
     const off = OFS_LFO + n * LINE_SIZE;
-    const numPoints = Math.min(LFO_MAX_POINTS, raw[off]);
-    const smooth = !!raw[off + 1];
     const x = [], y = [], power = [];
+    if (raw[off + 1] & LINE_STEPS) {             // steps -> points: each step flat to the next, jumps between
+      const steps = Math.min(LINE_MAX_STEPS, raw[off]);
+      for (let k = 0; k < steps; k++) {
+        const yk = raw[off + 3 + 2 * k] / 255;
+        x.push(raw[off + 2 + 2 * k] / 255, k + 1 < steps ? raw[off + 4 + 2 * k] / 255 : 1);
+        y.push(yk, yk);
+        power.push(0, 0);
+      }
+      lfos.push({ numPoints: x.length, smooth: false, steps, x, y, power });
+      continue;
+    }
+    const numPoints = Math.min(LFO_MAX_POINTS, raw[off]);
+    const smooth = !!(raw[off + 1] & LINE_SMOOTH);
     for (let i = 0; i < numPoints; i++) {
       x.push(raw[off + 2 + i] / 255);
       y.push(raw[off + 2 + LFO_MAX_POINTS + i] / 255);

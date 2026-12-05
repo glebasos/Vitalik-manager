@@ -170,6 +170,7 @@ const presetDir = "E:/Projects/FM1/Vitalik/Presets for Vital";
 const samplePresets = [
   "E:/Projects/FM1/Vitalik/LD_Release.vital",
   "E:/Projects/FM1/Vitalik/Phatt_Bass.vital",
+  "E:/Projects/FM1/Vitalik/DJST_Grand_Piano.vital",   // a recorded sample -> a scanned wavetable
   ...(fs.existsSync(presetDir)
     ? fs.readdirSync(presetDir).filter((f) => f.endsWith(".vital")).sort().map((f) => path.join(presetDir, f))
     : []),

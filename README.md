@@ -5,6 +5,7 @@ Lightweight, standalone preset & wavetable librarian for the **[Vitalik](https:/
 ## Features
 
 - **Native Vital Preset Support (`.vital`)**: Converts `.vital` presets directly (all 309 Vitalik v2 parameters, 16-slot modulation compaction, weighted 16-point LFO curve reduction, FX chain ordering, and embedded custom wavetables) with a detailed conversion report.
+- **Recorded Samples Become Wavetables**: A preset built on Vital's SAMPLE source (a piano, a voice) no longer plays white noise: the recording's pitch is detected, 16 cycles from its attack to its decay become a user wavetable on a free oscillator, and a free envelope scans them over the recording's length. Noise-like samples stay white noise.
 - **Wavetable Converter & 3D Visualizer**: Imports `.vitaltable`, `.wav` (8/16/24/32-bit PCM & float32), `.vitalbank`/`.zip`, and `.vkwt` into Vitalik's 16-frame × 120-harmonic Q15 spectrum format. Includes a 3D waterfall view, frame scrubber, harmonic spectrum display, and `.wav` export (16×2048 32-bit float, Serum/Vital compatible).
 - **Bidirectional USB-MIDI SysEx (`kit_backup.h`)**:
   - **Pull from Device** to inspect, reorganize, rename, or export presets & wavetables currently on your FM-1 / SMK-37.

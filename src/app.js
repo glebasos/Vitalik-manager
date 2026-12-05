@@ -1034,11 +1034,11 @@ function renderPresetInspector(pane, idx) {
     </div>
 
     <div class="card">
-      <div class="card-hdr"><h3>LFO Shapes (16-pt packed)</h3></div>
+      <div class="card-hdr"><h3>LFO Shapes (16 pts, or 24 steps)</h3></div>
       <div class="lfo-grid">
         ${info.lfos.map((l, i) => `
           <div class="lfo-box">
-            <div class="lfo-lbl"><span>LFO ${i + 1}</span><span>${l.numPoints} pts${l.smooth ? " · smooth" : ""}</span></div>
+            <div class="lfo-lbl"><span>LFO ${i + 1}</span><span>${l.steps ? `${l.steps} steps` : `${l.numPoints} pts`}${l.smooth ? " · smooth" : ""}</span></div>
             <canvas id="lfoCv${i}" width="180" height="52"></canvas>
           </div>
         `).join("")}
