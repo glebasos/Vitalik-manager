@@ -38,6 +38,7 @@ import {
   framesToUwtSpec,
   packUwtEntry,
   parseFlashSectors,
+  presetSourceName,
   remapPatchUwtRefs,
   renamePatchBytes,
   renderVitalWavetable,
@@ -249,6 +250,7 @@ async function importFileBytes(fileName, u8, targetSlot = null) {
     state.presets[slot] = {
       raw,
       name: report.name,
+      fullName: presetSourceName(j.preset_name, stem), // the Vital name; the device keeps only 11 chars of it
       notes: report.notes,
       version: report.version,
       author: report.author,
@@ -669,7 +671,7 @@ function renderSlotList() {
         const item = state.presets[idx];
         const tag = `U${String(idx + 1).padStart(2, "0")}`;
         if (q) {
-          const hay = `${tag} ${item ? item.name : "empty"}`.toLowerCase();
+          const hay = `${tag} ${item ? `${item.name} ${item.fullName || ""}` : "empty"}`.toLowerCase();
           if (!hay.includes(q)) continue;
         }
         blobHasMatch = true;
@@ -685,10 +687,14 @@ function renderSlotList() {
           const warnChip = item.notes && item.notes.length
             ? `<span class="chip warn" title="${escHtml(item.notes.join("\n"))}">${item.notes.length} note${item.notes.length > 1 ? "s" : ""}</span>`
             : "";
+          const fullName = item.fullName ? item.fullName.replace(/\s+/g, " ").trim() : "";
+          const fullChip = fullName && fullName.toUpperCase() !== item.name
+            ? `<span class="slot-full" title="Full Vital preset name (the device shows ${VK_NAME_MAX - 1} characters)">${escHtml(fullName)}</span>`
+            : "";
           row.innerHTML = `
             <span class="slot-id">${tag}</span>
             <div class="slot-main">
-              <div class="slot-name">${escHtml(item.name)}</div>
+              <div class="slot-name">${escHtml(item.name)}${fullChip}</div>
               <div class="slot-meta">
                 <span>${oscOn} osc · ${info ? info.mods.length : 0} mod</span>
                 ${wtChips}${warnChip}

@@ -29,6 +29,9 @@ import {
   buildFlashSectors,
   convertVitalPreset,
   engineAmount,
+  fitName,
+  VK_NAME_MAX,
+  presetSourceName,
   LINE_SIZE,
   lineGridY,
   crc32,
@@ -119,6 +122,13 @@ const alloc = (name, spec) => {
 const { raw, report } = convertVitalPreset(syntheticVital, "Test Lead", alloc);
 assert.equal(raw.length, PATCH_SIZE);
 assert.equal(report.name, "TEST LEAD");
+// Long preset names: shortened so they still say which preset it is (matches fit_name in vital_import.py)
+assert.equal(fitName("COOL - LEGEND LEAD - PARTY ROCK", VK_NAME_MAX), "PARTY ROCK");
+assert.equal(fitName("Daft Punk - Human After All - Lead - Vital", VK_NAME_MAX), "HUMAN AFTER");
+assert.equal(fitName("COOL - LEGEND SYNTH - THE FINAL COUNTDOWN", VK_NAME_MAX), "FNL CNTDWN");
+assert.equal(fitName("Cyberpunk 2077", VK_NAME_MAX), "CYBRPNK2077");
+assert.equal(fitName("DR_Linn_Tom", VK_NAME_MAX), "DR_LINN_TOM");
+assert.equal(presetSourceName("534455534354", "GTA_IV_PLUCK"), "GTA_IV_PLUCK");
 assert.equal(report.mods, 1);
 assert.equal(uwtSlots[0].name, "CUSTOM LINE");
 
@@ -181,6 +191,8 @@ const samplePresets = [
   "E:/Projects/FM1/Vitalik/DR_Linn_Tom.vital",        // velocity -> modulation amounts; velocity -> sample_level
   "E:/Projects/FM1/Vitalik/Morning_Keys.vital",       // velocity -> modulation amounts
   "E:/Projects/FM1/Vitalik/ZORG_KY_Lofi_keys.vital",  // velocity -> modulation amounts
+  "E:/Projects/FM1/Vitalik/Presets/COOL - LEGEND SYNTH - THE FINAL COUNTDOWN.vital", // long name -> fit_name
+  "E:/Projects/FM1/Vitalik/Presets/GTA_IV_PLUCK.vital",// preset_name has no letters -> the file name
   ...(fs.existsSync(presetDir)
     ? fs.readdirSync(presetDir).filter((f) => f.endsWith(".vital")).sort().map((f) => path.join(presetDir, f))
     : []),

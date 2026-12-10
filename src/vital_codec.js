@@ -99,6 +99,70 @@ export function sanitizeName(name, maxLen, fallback = "IMPORTED") {
   return (s || fallback).slice(0, maxLen - 1);
 }
 
+// Words that say what kind of sound a preset is, not which one it is: dropped first when a name is too long.
+const NAME_CATEGORY = new Set(["VITAL", "PRESET", "MIDI", "LEAD", "LD", "BASS", "BS", "PAD", "PD", "PLUCK", "PL",
+  "SYNTH", "SY", "KEY", "KEYS", "KY"]);
+const NAME_STOP = new Set(["THE", "A", "AN", "OF", "AND", "TO", "AKA", "FT", "FEAT"]);
+
+/** The .vital preset_name, or the file name when the preset name has no letters in it ("534455534354"). */
+export function presetSourceName(presetName, fallbackName) {
+  const n = String(presetName || "");
+  return /[A-Za-z]/.test(n) ? n : (fallbackName || n);
+}
+
+const trimCut = (s) => s.replace(/[ \-_.]+$/, "");
+
+/** A preset name shortened to maxLen - 1 chars so it still says which preset it is ("COOL - LEGEND LEAD - PARTY
+ *  ROCK" -> "PARTY ROCK"). A name that fits comes back as sanitizeName gives it. Must match fit_name in Vitalik's
+ *  tools/vital_import.py character for character (tests/verify_codec.mjs). */
+export function fitName(name, maxLen) {
+  const lim = maxLen - 1;
+  const s = sanitizeName(name, 1 << 20);
+  if (s.length <= lim) return s;
+  const segs = [];
+  for (const raw of s.split(/ +- +|\|/)) {
+    const seg = raw.replace(/[()[\]{}_]/g, " ").split(" ").filter(Boolean);
+    if (seg.length) segs.push(seg);
+  }
+  if (!segs.length) return trimCut(s.slice(0, lim)) || "IMPORTED";
+  let keep = segs.filter((w) => !w.every((t) => NAME_CATEGORY.has(t)));
+  if (!keep.length) keep = segs;
+  keep = keep.map((w) => {
+    const r = w.filter((t) => !NAME_CATEGORY.has(t));
+    return r.length ? r : w;
+  });
+  while (keep.length > 1 && keep.flat().join(" ").length > lim) keep.shift();
+  let words = keep.flat();
+  const size = () => words.join(" ").length;
+  if (size() > lim) {
+    const r = words.filter((t) => !NAME_STOP.has(t));
+    if (r.length) words = r;
+  }
+  // take the vowels out of the longest word of minLen chars or more
+  const squeeze = (minLen) => {
+    while (size() > lim) {
+      let best = -1;
+      words.forEach((t, i) => {
+        if (t.length >= minLen && /[AEIOU]/.test(t.slice(1)) && (best < 0 || t.length > words[best].length)) best = i;
+      });
+      if (best < 0) return;
+      words[best] = words[best][0] + words[best].slice(1).replace(/[AEIOU]/g, "");
+    }
+  };
+  // drop words from the end while what is left is still long enough
+  const drop = (keepAtLeast) => {
+    while (size() > lim && words.length > 1 && words.slice(0, -1).join(" ").length >= keepAtLeast) words.pop();
+  };
+  squeeze(6);
+  if (size() > lim && words.length > 1 && /^[0-9]+$/.test(words[words.length - 1])) {
+    words.splice(-2, 2, words[words.length - 2] + words[words.length - 1]); // CYBRPNK 2077 -> CYBRPNK2077
+  }
+  drop(8);
+  squeeze(4);
+  drop(5);
+  return trimCut(words.join(" ").slice(0, lim)) || "IMPORTED";
+}
+
 export function b64ToBytes(b64) {
   if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(b64, "base64"));
   const bin = atob(b64);
@@ -1484,7 +1548,7 @@ function convertSample(s, p, modSrc, modDst, slot, allocUwt, notes, usedWtNames)
 export function convertVitalPreset(vitalJson, fallbackName, allocUwt, opts = {}) {
   const preferBuiltin = !!opts.preferBuiltin;
   const s = { ...(vitalJson.settings || {}) };
-  const name = sanitizeName(vitalJson.preset_name || fallbackName, VK_NAME_MAX);
+  const name = fitName(presetSourceName(vitalJson.preset_name, fallbackName), VK_NAME_MAX);
   const versionStr = String(vitalJson.synth_version || "1.0.0");
   updateFromOlderVersion(s, versionStr);
 
