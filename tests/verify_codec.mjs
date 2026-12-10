@@ -193,6 +193,8 @@ const samplePresets = [
   "E:/Projects/FM1/Vitalik/ZORG_KY_Lofi_keys.vital",  // velocity -> modulation amounts
   "E:/Projects/FM1/Vitalik/Presets/COOL - LEGEND SYNTH - THE FINAL COUNTDOWN.vital", // long name -> fit_name
   "E:/Projects/FM1/Vitalik/Presets/GTA_IV_PLUCK.vital",// preset_name has no letters -> the file name
+  "E:/Projects/FM1/Vitalik/Presets/COOL - LEGEND LEAD - WAKE ME UP.vital", // a sample loudest at its end: pitch
+                                                      // found by the fallback windows (was white noise)
   ...(fs.existsSync(presetDir)
     ? fs.readdirSync(presetDir).filter((f) => f.endsWith(".vital")).sort().map((f) => path.join(presetDir, f))
     : []),
@@ -350,6 +352,7 @@ const makeupPresets = [
   "E:/Projects/FM1/Vitalik/DJST_Grand_Piano.vital",    // multiband at a low mix, on a sampled table
   "E:/Projects/FM1/Vitalik/Particle_Arts_Lead.vital",  // past the volume's +6 dB: into the oscillator levels
   "E:/Projects/FM1/Vitalik/DR_Linn_Tom.vital",         // silent until velocity -> modulation amounts were baked
+  "E:/Projects/FM1/Vitalik/Presets/COOL - LEGEND LEAD - WAKE ME UP.vital", // its sample no longer plays as noise
 ].filter((p) => fs.existsSync(p));
 if (fs.existsSync(path.join(vitalikTools, "vital_import.py")) && makeupPresets.length) {
   for (const fn of makeupPresets) {

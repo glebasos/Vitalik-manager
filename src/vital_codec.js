@@ -1309,13 +1309,12 @@ export function detectSamplePitch(x, sr) {
   const tmin = Math.max(2, Math.trunc(sr / 4000));
   if (win < 64 || tmax <= tmin + 2) return [0, 0];
   const found = [];
-  for (const dly of [0.03, 0.08, 0.15, 0.25, 0.4]) {
-    const st = peak + Math.trunc(sr * dly);
-    if (st + win + tmax >= x.length) continue;
+  const measure = (st) => {
+    if (st + win + tmax >= x.length) return;
     const seg = x.subarray(st, st + win + tmax);
     let e = 0;
     for (let i = 0; i < seg.length; i++) e += seg[i] * seg[i];
-    if (Math.sqrt(e / seg.length) < 1e-4) continue;
+    if (Math.sqrt(e / seg.length) < 1e-4) return;
     const nfft = 1 << Math.ceil(Math.log2(seg.length + win));
     const aRe = new Float64Array(nfft), aIm = new Float64Array(nfft), bRe = new Float64Array(nfft), bIm = new Float64Array(nfft);
     aRe.set(seg); bRe.set(seg.subarray(0, win));
@@ -1349,6 +1348,13 @@ export function detectSamplePitch(x, sr) {
       frac = Math.abs(den) > 1e-12 ? (0.5 * (a - c)) / den : 0;
     }
     found.push([sr / (tau + Math.max(-0.5, Math.min(0.5, frac))), Math.max(0, 1 - cmnd[tau])]);
+  };
+  for (const dly of [0.03, 0.08, 0.15, 0.25, 0.4]) measure(peak + Math.trunc(sr * dly));
+  if (!found.length) {
+    // no window fits after the loudest point: a sustained loop whose loudest 10 ms falls near its end (WAKE ME
+    // UP's 1 s supersaw peaks at 0.98 s). Measure 5 windows spread from its start to the last that fits instead.
+    const last = x.length - win - tmax - 1;
+    if (last >= 0) for (let k = 0; k < 5; k++) measure(Math.floor((k * last) / 4));
   }
   if (!found.length) return [0, 0];
   const good = found.filter(([, c]) => c >= SAMPLE_MIN_CLARITY).map(([f]) => f);
